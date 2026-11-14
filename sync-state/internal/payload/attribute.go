@@ -13,7 +13,7 @@ package payload
 // (cache-trigger-add-queue-20260121-bigly-refactor.sql:1683-1804)
 //
 // attributeId grammar: "{gridAttributeType}-{objectTypeId}-{objectIndex}"
-// where gridAttributeType is 0..14 (see grid.go for the label map).
+// where gridAttributeType is 0..15 (see grid.go for the label map).
 type Grid struct {
 	AttributeID string `json:"attributeId"`
 	Value       string `json:"value"` // empty string => DELETE

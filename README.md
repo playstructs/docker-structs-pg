@@ -123,3 +123,23 @@ Influence delivery additionally requires `influence-grass-20261111`. Sync-state
 writes complete event frames transactionally after each changed block; deploy the
 paired structs-grass outbox publisher to deliver them. Stop the previous writer
 while applying this schema/writer upgrade. See `sync-state/docs/influence-20261111.md`.
+
+### v0.23.0 connection capacity maximum writer
+
+The writer now labels grid attribute 15 as `connectionCapacityMaximum`, retains
+exact uint64 values, and repairs mislabeled rows even when their value is unchanged.
+Deploy structs-pg migration `grid-connection-capacity-maximum-20261114` before
+starting this writer. It adds the cap value constraint, legacy SQL ingestion,
+label repair, and exact GRASS formatting. `planet-sector-20261110` remains required.
+
+The default `STRUCTS_PG_REF` pins `b231d7ff7b856cfde0302260d73058a34dca3723`,
+which contains that migration. Push the structs-pg commit before building this
+image so the build can fetch it. Custom schema pins must also contain the migration.
+Do not deploy the updated writer with an image containing only the old schema.
+Stop the old writer, migrate/verify, then start the new image before height 3,621,500.
+
+Verification: `go test ./...` in `sync-state`; against an isolated migrated DB,
+set `INTEGRATION_DATABASE_URL` and run `go test ./internal/events -run
+'TestHandler_GridConnectionCapacityMaximum|TestGridCapNotification' -v`.
+These tests cover exact values, label repair, idempotent replay, zero/deletion,
+invalid values, and real PostgreSQL notification payloads.

@@ -175,7 +175,7 @@ func TestGridLabelFor(t *testing.T) {
 	for i, want := range []string{"ore", "fuel", "capacity", "load",
 		"structsLoad", "power", "connectionCapacity", "connectionCount",
 		"allocationPointerStart", "allocationPointerEnd",
-		"proxyNonce", "lastAction", "nonce", "ready", "checkpointBlock"} {
+		"proxyNonce", "lastAction", "nonce", "ready", "checkpointBlock", "connectionCapacityMaximum"} {
 		if got := gridLabelFor(i); got != want {
 			t.Errorf("gridLabelFor(%d) = %q want %q", i, got, want)
 		}
@@ -183,8 +183,8 @@ func TestGridLabelFor(t *testing.T) {
 	if got := gridLabelFor(-1); got != "" {
 		t.Errorf("gridLabelFor(-1) = %q want empty", got)
 	}
-	if got := gridLabelFor(15); got != "" {
-		t.Errorf("gridLabelFor(15) = %q want empty", got)
+	if got := gridLabelFor(16); got != "" {
+		t.Errorf("gridLabelFor(16) = %q want empty", got)
 	}
 }
 

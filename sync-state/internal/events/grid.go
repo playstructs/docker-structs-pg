@@ -19,7 +19,7 @@ import (
 //
 // attributeId grammar: "{gridAttributeType}-{objectTypeId}-{objectIndex}"
 //
-//   - gridAttributeType (split_part 1) — 0..14 (label table below).
+//   - gridAttributeType (split_part 1) — 0..15 (label table below).
 //   - objectTypeId      (split_part 2) — 0..11, maps to structs.object_type
 //     labels (objecttype package).
 //   - objectIndex       (split_part 3) — numeric index for the object.
@@ -34,34 +34,33 @@ import (
 //     guard. If the upsert actually wrote (rowcount > 0) AND subIdx ∈ 0..7,
 //     also append the new `value=N` row to the stat_* hypertable.
 //
-// Sub-indexes 8..14 are grid-only (no stat partner). Anything outside
-// 0..14 is silently accepted as a grid row with NULL attribute_type
-// (matches SQL's CASE … END returning NULL for unknown prefixes).
+// Sub-indexes 8..15 are grid-only (no stat partner). Anything outside
+// 0..15 maps to NULL and is rejected by the deployed NOT NULL constraint.
 type gridHandler struct{}
 
 func (gridHandler) CompositeKey() string {
 	return "structs.structs.EventGrid.gridRecord"
 }
 
-// gridAttrLabels mirrors the SQL CASE on lines 1731-1747 of
-// bigly-refactor.sql. Indexed by the integer prefix; entries 8..14 are
-// grid-only and have no stat_* partner.
+// gridAttrLabels includes the v0.23.0 connection capacity maximum.
+// Indexed by the integer prefix; entries 8..15 have no stat_* partner.
 var gridAttrLabels = [...]string{
-	"ore",                    // 0
-	"fuel",                   // 1
-	"capacity",               // 2
-	"load",                   // 3
-	"structsLoad",            // 4
-	"power",                  // 5
-	"connectionCapacity",     // 6
-	"connectionCount",        // 7
-	"allocationPointerStart", // 8
-	"allocationPointerEnd",   // 9
-	"proxyNonce",             // 10
-	"lastAction",             // 11
-	"nonce",                  // 12
-	"ready",                  // 13
-	"checkpointBlock",        // 14
+	"ore",                       // 0
+	"fuel",                      // 1
+	"capacity",                  // 2
+	"load",                      // 3
+	"structsLoad",               // 4
+	"power",                     // 5
+	"connectionCapacity",        // 6
+	"connectionCount",           // 7
+	"allocationPointerStart",    // 8
+	"allocationPointerEnd",      // 9
+	"proxyNonce",                // 10
+	"lastAction",                // 11
+	"nonce",                     // 12
+	"ready",                     // 13
+	"checkpointBlock",           // 14
+	"connectionCapacityMaximum", // 15
 }
 
 const gridDeleteSQL = `DELETE FROM structs.grid WHERE id = $1`
@@ -71,9 +70,11 @@ INSERT INTO structs.grid (
     id, attribute_type, object_type, object_index, object_id, val, updated_at
 ) VALUES ($1, $2, $3, $4, $5, $6, NOW())
 ON CONFLICT (id) DO UPDATE
-   SET val        = EXCLUDED.val,
+   SET attribute_type = EXCLUDED.attribute_type,
+       val        = EXCLUDED.val,
        updated_at = EXCLUDED.updated_at
- WHERE structs.grid.val IS DISTINCT FROM EXCLUDED.val`
+ WHERE structs.grid.val IS DISTINCT FROM EXCLUDED.val
+    OR structs.grid.attribute_type IS DISTINCT FROM EXCLUDED.attribute_type`
 
 // Stat rows for sub-indexes 0..7 are buffered (see internal/buffers) and
 // flushed via pgx.CopyFrom at end-of-block / end-of-window. The legacy
@@ -195,7 +196,7 @@ func gridLabelFor(subIdx int) string {
 	return gridAttrLabels[subIdx]
 }
 
-// writeGridStat buffers the stat_* row for sub-indexes 0..7. 8..14 (and
+// writeGridStat buffers the stat_* row for sub-indexes 0..7. 8..15 (and
 // anything else) are no-ops — the SQL CASE has no ELSE clause for those.
 // Sub-indexes that bind object_type (NOT NULL on the stat hypertables)
 // require objTypeID to be a valid 0..11 enum id; otherwise we surface the
