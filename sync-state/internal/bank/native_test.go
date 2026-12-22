@@ -47,10 +47,8 @@ func TestNativeChanges_RedelegationUsesSameMessageOwner(t *testing.T) {
 }
 
 func TestNativeChanges_ValidatorCreationAndSlash(t *testing.T) {
-	stream := []rpc.Event{
-		nativeEvent("coin_spent", "spender", "owner", "amount", "10ualpha"),
-		nativeEvent("create_validator", "validator", "operator", "amount", "10ualpha"),
-	}
+	stream := stakingMove("owner", notBondedPool, "10ualpha",
+		nativeEvent("create_validator", "validator", "operator", "amount", "10ualpha"))
 	got, err := NativeChanges(nil, []rpc.TxResult{{Events: stream}})
 	if err != nil || len(got.Addresses) != 1 || got.Addresses[0] != "owner" || len(got.Validators) != 1 {
 		t.Fatalf("self delegation: %+v %v", got, err)

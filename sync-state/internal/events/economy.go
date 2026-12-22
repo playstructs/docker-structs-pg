@@ -10,14 +10,16 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"sync-state/internal/payload"
+	"sync-state/internal/protocol"
 )
 
 var ownerIDPattern = regexp.MustCompile(`^[01]-[1-9][0-9]*$`)
+var depotIDPattern = regexp.MustCompile(`^12-[1-9][0-9]*$`)
 var reactorIDPattern = regexp.MustCompile(`^3-[1-9][0-9]*$`)
 
 func dirtyOwner(b BlockContext, id string) {
 	if strings.HasPrefix(id, "0-") {
-		b.Dirty.Guild(id)
+		b.Dirty.GuildInventory(id)
 	} else if strings.HasPrefix(id, "1-") {
 		b.Dirty.Player(id)
 	}
@@ -34,8 +36,12 @@ func (vaultAddressHandler) Handle(ctx context.Context, tx pgx.Tx, b BlockContext
 	if err != nil {
 		return err
 	}
-	if !ownerIDPattern.MatchString(p.OwnerID) || p.VaultAddress == "" {
+	isDepot := b.V024Active() && depotIDPattern.MatchString(p.OwnerID)
+	if (!ownerIDPattern.MatchString(p.OwnerID) && !isDepot) || p.VaultAddress == "" {
 		return fmt.Errorf("vault: invalid owner or empty address")
+	}
+	if b.V024Active() && p.VaultAddress != protocol.VaultAddress(p.OwnerID) {
+		return fmt.Errorf("vault: address does not match owner %s", p.OwnerID)
 	}
 	// Vault identity is immutable. accountCreated=false still establishes the
 	// association; it must not mint a deposit or grant signing authority.
@@ -56,7 +62,11 @@ func (vaultAddressHandler) Handle(ctx context.Context, tx pgx.Tx, b BlockContext
 	if !matches {
 		return fmt.Errorf("vault: conflicting identity for owner %s", p.OwnerID)
 	}
-	dirtyOwner(b, p.OwnerID)
+	if isDepot {
+		b.Dirty.Depot(p.OwnerID)
+	} else {
+		dirtyOwner(b, p.OwnerID)
+	}
 	b.Dirty.Address(p.VaultAddress)
 	return nil
 }
@@ -172,7 +182,7 @@ func (guildRankPurchaseHandler) Handle(_ context.Context, _ pgx.Tx, b BlockConte
 	}
 	// The receipt does not move money or replace membership. Those have their
 	// own authoritative events, including valid zero-price purchases.
-	b.Dirty.Guild(p.GuildID)
+	b.Dirty.GuildInventory(p.GuildID)
 	b.Dirty.Player(p.PlayerID)
 	return nil
 }

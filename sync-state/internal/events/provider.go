@@ -30,8 +30,9 @@ INSERT INTO structs.provider (
     duration_minimum, duration_maximum,
     provider_cancellation_penalty, consumer_cancellation_penalty,
     creator, owner,
+    rate_capacity, closing, collateral_reserve, pending_earnings, reserve_set_aside,
     created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW())
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NOW(), NOW())
 ON CONFLICT (id) DO UPDATE
    SET substation_id                 = EXCLUDED.substation_id,
        rate_amount                   = EXCLUDED.rate_amount,
@@ -44,6 +45,11 @@ ON CONFLICT (id) DO UPDATE
        provider_cancellation_penalty = EXCLUDED.provider_cancellation_penalty,
        consumer_cancellation_penalty = EXCLUDED.consumer_cancellation_penalty,
        owner                         = EXCLUDED.owner,
+       rate_capacity                 = EXCLUDED.rate_capacity,
+       closing                       = EXCLUDED.closing,
+       collateral_reserve            = EXCLUDED.collateral_reserve,
+       pending_earnings              = EXCLUDED.pending_earnings,
+       reserve_set_aside             = EXCLUDED.reserve_set_aside,
        updated_at                    = NOW()
  WHERE structs.provider.substation_id    IS DISTINCT FROM EXCLUDED.substation_id
     OR structs.provider.rate_amount      IS DISTINCT FROM EXCLUDED.rate_amount
@@ -55,17 +61,42 @@ ON CONFLICT (id) DO UPDATE
     OR structs.provider.duration_maximum IS DISTINCT FROM EXCLUDED.duration_maximum
     OR structs.provider.provider_cancellation_penalty IS DISTINCT FROM EXCLUDED.provider_cancellation_penalty
     OR structs.provider.consumer_cancellation_penalty IS DISTINCT FROM EXCLUDED.consumer_cancellation_penalty
-    OR structs.provider.owner IS DISTINCT FROM EXCLUDED.owner`
+    OR structs.provider.rate_capacity IS DISTINCT FROM EXCLUDED.rate_capacity
+    OR structs.provider.closing IS DISTINCT FROM EXCLUDED.closing
+    OR structs.provider.collateral_reserve IS DISTINCT FROM EXCLUDED.collateral_reserve
+    OR structs.provider.pending_earnings IS DISTINCT FROM EXCLUDED.pending_earnings
+    OR structs.provider.reserve_set_aside IS DISTINCT FROM EXCLUDED.reserve_set_aside
+    OR structs.provider.owner IS DISTINCT FROM EXCLUDED.owner
+ RETURNING (OLD.id, OLD.owner, OLD.rate_amount, OLD.rate_denom, OLD.rate_capacity, OLD.closing, OLD.reserve_set_aside)
+     IS DISTINCT FROM
+     (NEW.id, NEW.owner, NEW.rate_amount, NEW.rate_denom, NEW.rate_capacity, NEW.closing, NEW.reserve_set_aside)`
 
 func (providerHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw json.RawMessage) error {
-	p, err := payload.Decode[payload.Provider](raw)
+	p, err := payload.DecodeVersioned[payload.Provider](raw, bctx.V024Active(),
+		"rateCapacity", "closing", "collateralReserve", "pendingEarnings", "reserveSetAside")
 	if err != nil {
 		return err
 	}
 	if p.ID == "" {
 		return fmt.Errorf("provider: empty id")
 	}
-	if _, err := tx.Exec(ctx, providerUpsertSQL,
+	var reserve, pending any
+	if bctx.V024Active() {
+		reserve, pending, err = providerAccounting(p.CollateralReserve, p.PendingEarnings)
+		if err != nil {
+			return err
+		}
+		if applied, err := economyEventApplied(ctx, tx, bctx, "provider", p.ID); err != nil || applied {
+			return err
+		}
+	} else {
+		p.RateCapacity, p.Closing, p.ReserveSetAside = 1, false, false
+	}
+	if p.RateCapacity == 0 {
+		p.RateCapacity = 1
+	}
+	var rankingChanged bool
+	err = tx.QueryRow(ctx, providerUpsertSQL,
 		p.ID,
 		p.Index.Int64(),
 		payload.NullableText(p.SubstationID),
@@ -80,12 +111,19 @@ func (providerHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext,
 		p.ConsumerCancellationPenalty.PgValue(),
 		payload.NullableText(p.Creator),
 		payload.NullableText(p.Owner),
-	); err != nil {
+		p.RateCapacity.PgValue(), p.Closing, reserve, pending, p.ReserveSetAside,
+	).Scan(&rankingChanged)
+	if err != nil && err != pgx.ErrNoRows {
 		return fmt.Errorf("provider upsert id=%s: %w", p.ID, err)
 	}
 	if err := upsertPlayerObject(ctx, tx, p.ID, p.Owner); err != nil {
 		return err
 	}
-	bctx.Dirty.Provider(p.ID)
+	if rankingChanged {
+		bctx.Dirty.Provider(p.ID)
+	}
+	if bctx.V024Active() {
+		return recordEconomyPosition(ctx, tx, bctx, "provider", p.ID)
+	}
 	return nil
 }

@@ -16,6 +16,7 @@ func TestLabels(t *testing.T) {
 		Fleet:      "fleet",
 		Provider:   "provider",
 		Agreement:  "agreement",
+		FleetDepot: "fleetDepot",
 	}
 	for k, v := range want {
 		if got := k.Label(); got != v {
@@ -28,12 +29,12 @@ func TestLabels(t *testing.T) {
 }
 
 func TestFromIDRange(t *testing.T) {
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 13; i++ {
 		if _, ok := FromID(i); !ok {
 			t.Errorf("FromID(%d) = false, want true", i)
 		}
 	}
-	for _, i := range []int{-1, 12, 99} {
+	for _, i := range []int{-1, 13, 99} {
 		if _, ok := FromID(i); ok {
 			t.Errorf("FromID(%d) = true, want false", i)
 		}
@@ -49,6 +50,7 @@ func TestFormatParse(t *testing.T) {
 		{Guild, 0, "0-0"},
 		{Planet, 42, "2-42"},
 		{Agreement, 12345, "11-12345"},
+		{FleetDepot, 77, "12-77"},
 	}
 	for _, c := range cases {
 		got := Format(c.k, c.index)
@@ -78,7 +80,7 @@ func TestParseSuffix(t *testing.T) {
 }
 
 func TestParseErrors(t *testing.T) {
-	for _, bad := range []string{"", "x", "12-0", "-1-0", "abc-1", "1-abc"} {
+	for _, bad := range []string{"", "x", "13-0", "-1-0", "abc-1", "1-abc"} {
 		if _, _, _, err := Parse(bad); err == nil {
 			t.Errorf("Parse(%q) expected error", bad)
 		}

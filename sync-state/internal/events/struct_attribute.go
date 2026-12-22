@@ -83,14 +83,13 @@ ON CONFLICT (id) DO UPDATE
 // were removed when the bulk-COPY path landed.
 
 // structDestroyedUpdateSQL applies the destruction stamp when a status
-// upsert lands a value with bit 32 set. No IS DISTINCT FROM guard — the
-// SQL doesn't have one either; the rowcount gate on the outer
-// struct_attribute write is what keeps it idempotent.
+// upsert lands a value with bit 32 set. A lifecycle receipt can already
+// have stamped the row in the same block.
 const structDestroyedUpdateSQL = `
 UPDATE structs.struct
    SET is_destroyed     = TRUE,
        destroyed_block  = $2
- WHERE id = $1`
+ WHERE id = $1 AND (is_destroyed IS NOT TRUE OR destroyed_block IS DISTINCT FROM $2)`
 
 func (structAttributeHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw json.RawMessage) error {
 	p, err := payload.Decode[payload.StructAttribute](raw)
@@ -111,6 +110,16 @@ func (structAttributeHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockC
 	val, err := parseAttributeValue(p.Value)
 	if err != nil {
 		return fmt.Errorf("struct_attribute: invalid val %q for id=%s: %w", p.Value, p.AttributeID, err)
+	}
+
+	if bctx.Work != nil && objTypeID == int(objecttype.Struct) && (attrType == 2 || (attrType == 1 && val == 1)) {
+		bctx.Work.targets[rawObjectID] = struct{}{}
+	}
+	if bctx.V024Active() && attrType == 1 && objTypeID == int(objecttype.Struct) {
+		fresh, err := recordHull(ctx, tx, bctx, rawObjectID, "status", payload.Uint64(val).PgValue(), nil, raw)
+		if err != nil || !fresh {
+			return err
+		}
 	}
 
 	// Status clear would make /api/struct/player/{id} report COALESCE(0)
@@ -169,8 +178,10 @@ func (structAttributeHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockC
 			// otherwise linger. Clean them up here, in the same tx as
 			// the destroy stamp. Gated by the outer upsert returning a row
 			// so a re-emitted identical status is a no-op.
-			if err := clearDefendersOfDestroyedProtected(ctx, tx, bctx, rawObjectID, objIndex); err != nil {
-				return fmt.Errorf("struct_attribute destroy defender cleanup id=%s: %w", rawObjectID, err)
+			if !bctx.V024Active() {
+				if err := clearDefendersOfDestroyedProtected(ctx, tx, bctx, rawObjectID, objIndex); err != nil {
+					return fmt.Errorf("struct_attribute destroy defender cleanup id=%s: %w", rawObjectID, err)
+				}
 			}
 		}
 	}

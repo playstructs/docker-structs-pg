@@ -21,7 +21,7 @@ import (
 //
 // PLANET_ACTIVITY: emits the timeline row directly. The dropped
 // PLANET_ACTIVITY_RAID_STATUS trigger (cache-system.sql:1196) used to do
-// this. We emit ONLY when the upsert actually wrote/changed a row
+// this. Ordinary status changes emit only on an upsert
 // (matching PG's AFTER INSERT OR UPDATE semantics — UPDATEs whose WHERE
 // guard filtered them out do NOT fire the trigger in PG, so we use
 // rows-affected to mirror that behavior exactly).
@@ -49,6 +49,23 @@ func (raidHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw
 	}
 	if p.PlanetID == "" {
 		return fmt.Errorf("raid: empty planetId")
+	}
+	// Raid completion sends the winner home first. The keeper announces
+	// the successor (initiated, possibly shieldsVulnerable) before reporting
+	// the old fleet's success. Preserve that winner in the timeline without
+	// replacing the successor in the one-row-per-planet snapshot.
+	if f := bctx.Fleets; f != nil {
+		if p.Status == "initiated" {
+			if f.initiated == nil {
+				f.initiated = make(map[string]string)
+			}
+			f.initiated[p.PlanetID] = p.FleetID
+		}
+		if p.Status == "raidSuccessful" {
+			if next := f.initiated[p.PlanetID]; next != "" && next != p.FleetID {
+				return emitRaidStatusActivity(ctx, tx, bctx, p)
+			}
+		}
 	}
 	tag, err := tx.Exec(ctx, raidUpsertSQL,
 		nullIfEmpty(p.FleetID),

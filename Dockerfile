@@ -77,17 +77,19 @@ RUN rm -rf /var/lib/apt/lists/*
 RUN addgroup --system structs && \
     adduser --system --home /src/structs --shell /bin/bash --group structs
 
-# Clone down structs-pg for database schematics
-ARG STRUCTS_PG_REF=b231d7ff7b856cfde0302260d73058a34dca3723
+# A build must identify the published schema revision paired with this writer.
+ARG STRUCTS_PG_REF
 ENV STRUCTS_PG_REF=${STRUCTS_PG_REF} \
     STRUCTS_PG_MIGRATION_MODE=main \
     STRUCTS_PG_MIGRATION_TARGET=latest
 LABEL io.structs.pg.revision=${STRUCTS_PG_REF}
 WORKDIR /src
 RUN mkdir /src/scripts
+COPY scripts/check-schema.sh /src/scripts/
 
-RUN test "${#STRUCTS_PG_REF}" = 40 && \
-    case "${STRUCTS_PG_REF}" in *[!0-9a-f]*) exit 1;; esac && \
+RUN if [ "${#STRUCTS_PG_REF}" != 40 ] || ! printf '%s' "${STRUCTS_PG_REF}" | grep -Eq '^[0-9a-f]{40}$'; then \
+        echo 'Pass --build-arg STRUCTS_PG_REF=<full lowercase structs-pg commit SHA>' >&2; exit 1; \
+    fi && \
     git init structs-pg && \
     git -C structs-pg remote add origin https://github.com/playstructs/structs-pg.git && \
     git -C structs-pg fetch --depth=1 origin "${STRUCTS_PG_REF}" && \
@@ -102,7 +104,8 @@ RUN test "${#STRUCTS_PG_REF}" = 40 && \
     test -f structs-pg/deploy/function-api-work-20261108-target-lookups.sql && \
     test -f structs-pg/deploy/influence-schema-20261111.sql && \
     test -f structs-pg/deploy/influence-projector-20261111.sql && \
-    test -f structs-pg/deploy/grid-connection-capacity-maximum-20261114.sql
+    test -f structs-pg/deploy/grid-connection-capacity-maximum-20261114.sql && \
+    sh /src/scripts/check-schema.sh structs-pg
 COPY conf/sqitch.conf /src/structs-pg/
 COPY scripts/ /src/scripts/
 RUN chmod +x /src/scripts/*.sh

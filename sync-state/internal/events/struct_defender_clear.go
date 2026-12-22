@@ -14,9 +14,9 @@ import (
 // structDefenderClearHandler ports cache.handle_event_struct_defender_clear
 // (cache-trigger-add-queue-20260121-bigly-refactor.sql:865-883).
 //
-// Always deletes TWO rows:
-//   1. structs.struct_defender WHERE defending_struct_id = $1
-//   2. structs.struct_attribute WHERE id = '5-' || $1
+// Legacy events delete two rows:
+//  1. structs.struct_defender WHERE defending_struct_id = $1
+//  2. structs.struct_attribute WHERE id = '5-' || $1
 //
 // The struct_attribute side-effect mirrors the SQL handler exactly. The
 // '5-' prefix is the attribute type id for defender-related grid state
@@ -65,6 +65,28 @@ func (structDefenderClearHandler) Handle(ctx context.Context, tx pgx.Tx, bctx Bl
 	}
 	if p.DefendingStructID == "" {
 		return fmt.Errorf("struct_defender_clear: empty defending_struct_id")
+	}
+
+	if bctx.V024Active() {
+		// A replayed clear for A must not remove a subsequent assignment to B.
+		if !hullIDPattern.MatchString(p.ProtectedStructID) || !hullIDPattern.MatchString(p.DefendingStructID) {
+			return fmt.Errorf("struct_defender_clear: invalid defender pair")
+		}
+		index, err := parseAttributeValue(p.ProtectedStructID[2:])
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, structDefenderClearDefenderSQL+" AND protected_struct_id=$2", p.DefendingStructID, p.ProtectedStructID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, structDefenderClearAttributeSQL+" AND val=$2", p.DefendingStructID, p.ProtectedStructID[2:])
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			return emitStructDefenseRemove(ctx, tx, bctx, index, p.DefendingStructID)
+		}
+		return nil
 	}
 
 	// Capture the protectedStructIndex val before the delete so the

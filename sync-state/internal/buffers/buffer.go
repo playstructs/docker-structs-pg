@@ -39,7 +39,8 @@ func EncodeLedgerEventIndex(chainEventIndex, leg int) int {
 
 // LedgerDelta is one newly-inserted ledger row's contribution to
 // structs.api_inventory. Replayed events (ON CONFLICT DO NOTHING) are
-// omitted, so applying these deltas is idempotent.
+// omitted, so applying these deltas is idempotent. Depot struct movements
+// are historical quantities, not balances in the bank module.
 type LedgerDelta struct {
 	Address string
 	Denom   string
@@ -422,7 +423,8 @@ INSERT INTO structs.ledger
 VALUES ` + strings.Join(placeholders, ",") + `
 ON CONFLICT (time, chain_id, tx_index, msg_index, event_index, denom) DO NOTHING
 RETURNING address, denom,
-          CASE direction WHEN 'credit' THEN amount_p ELSE -amount_p END::text AS delta`
+          CASE direction WHEN 'credit' THEN amount_p ELSE -amount_p END::text AS delta,
+          structs.is_depot_struct(denom,action)`
 	qrows, err := tx.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
@@ -431,10 +433,13 @@ RETURNING address, denom,
 	var deltas []LedgerDelta
 	for qrows.Next() {
 		var d LedgerDelta
-		if err := qrows.Scan(&d.Address, &d.Denom, &d.Delta); err != nil {
+		var historyOnly bool
+		if err := qrows.Scan(&d.Address, &d.Denom, &d.Delta, &historyOnly); err != nil {
 			return nil, err
 		}
-		deltas = append(deltas, d)
+		if !historyOnly {
+			deltas = append(deltas, d)
+		}
 	}
 	return deltas, qrows.Err()
 }
@@ -556,23 +561,32 @@ func flushPlanetActivity(ctx context.Context, tx pgx.Tx, rows []PlanetActivityRo
 // without object_type) only differ by column list and per-row payload.
 // withObjectType=true binds the object_type::structs.object_type column;
 // callers must populate ObjectType on each row in that case.
+// A block is never split between COPY batches. Its ordinal breaks ties
+// between samples for the same object at the same height and timestamp.
 func flushStat(ctx context.Context, tx pgx.Tx, table string, withObjectType bool, rows []StatRow) error {
 	var cols []string
 	if withObjectType {
-		cols = []string{"time", "object_type", "object_index", "value", "block_height"}
+		cols = []string{"time", "object_type", "object_index", "value", "block_height", "sample_order"}
 	} else {
-		cols = []string{"time", "object_index", "value", "block_height"}
+		cols = []string{"time", "object_index", "value", "block_height", "sample_order"}
 	}
+	// Each metric is copied in event order. Reset per block so replay
+	// yields identical coordinates regardless of the bulk window size.
+	first := 0
 	src := pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {
 		r := rows[i]
+		if i == 0 || r.BlockHeight != rows[i-1].BlockHeight {
+			first = i
+		}
+		order := int32(i - first)
 		if withObjectType {
 			var ot any
 			if r.ObjectType != nil {
 				ot = *r.ObjectType
 			}
-			return []any{r.Time, ot, r.ObjectIndex, r.Value, r.BlockHeight}, nil
+			return []any{r.Time, ot, r.ObjectIndex, r.Value, r.BlockHeight, order}, nil
 		}
-		return []any{r.Time, r.ObjectIndex, r.Value, r.BlockHeight}, nil
+		return []any{r.Time, r.ObjectIndex, r.Value, r.BlockHeight, order}, nil
 	})
 	_, err := tx.CopyFrom(ctx, pgx.Identifier{"structs", table}, cols, src)
 	return err

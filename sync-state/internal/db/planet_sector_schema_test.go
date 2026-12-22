@@ -13,8 +13,9 @@ func TestEconomySchema_PlanetSectorRequired(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	// This disposable transaction models starting the new writer on old schema.
-	if _, err := tx.Exec(ctx, `DROP VIEW view.planet; ALTER TABLE structs.planet DROP COLUMN sector`); err != nil {
+	// Simulate a missing base column without dropping dependent views such as
+	// the legacy planet view retained for pre-activation rollback.
+	if _, err := tx.Exec(ctx, `ALTER TABLE structs.planet RENAME COLUMN sector TO missing_sector`); err != nil {
 		t.Fatal(err)
 	}
 	if err := CheckEconomySchema(ctx, tx); err == nil || !strings.Contains(err.Error(), "structs.planet.sector") {

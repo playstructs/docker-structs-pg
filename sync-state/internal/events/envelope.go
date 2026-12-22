@@ -12,7 +12,7 @@ import (
 func Envelope(ev rpc.Event) (json.RawMessage, error) {
 	fields := make(map[string]json.RawMessage, len(ev.Attributes))
 	for _, attr := range ev.Attributes {
-		if attr.Key == "mode" || attr.Key == "msg_index" {
+		if attr.Key == "mode" || attr.Key == "msg_index" || attr.Key == "authz_msg_index" {
 			continue
 		}
 		if _, exists := fields[attr.Key]; exists {

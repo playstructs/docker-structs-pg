@@ -49,11 +49,11 @@ func UpsertUnknownEntries(ctx context.Context, pool *pgxpool.Pool, chainID strin
 		))
 		var payload any
 		if len(d.SamplePayload) > 0 {
-			payload = string(d.SamplePayload)
+			payload = string(mirrorJSON(d.SamplePayload, false))
 		}
 		args = append(args,
 			chainID,
-			key,
+			MirrorText(key),
 			int64(d.Count),
 			d.FirstHeight,
 			d.LastHeight,

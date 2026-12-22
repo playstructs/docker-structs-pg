@@ -57,6 +57,14 @@ func (deleteHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, r
 			bctx.Dirty.Provider(*provider)
 		}
 	case objecttype.Provider:
+		if bctx.V024Active() {
+			if applied, err := economyEventApplied(ctx, tx, bctx, "provider", id); err != nil || applied {
+				return err
+			}
+			if err := recordEconomyPosition(ctx, tx, bctx, "provider", id); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM structs.player_object WHERE object_id IN (SELECT id FROM structs.agreement WHERE provider_id = $1)`, id); err != nil {
 			return fmt.Errorf("delete provider agreement sidecars %s: %w", id, err)
 		}
@@ -107,22 +115,36 @@ func (deleteHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, r
 		if _, err := tx.Exec(ctx, `DELETE FROM structs.substation WHERE id = $1`, id); err != nil {
 			return fmt.Errorf("delete substation %s: %w", id, err)
 		}
-		bctx.Dirty.Substation(id)
+		bctx.Dirty.GridObject(id)
 	case objecttype.Guild:
 		if _, err := tx.Exec(ctx, `DELETE FROM structs.guild WHERE id = $1`, id); err != nil {
 			return fmt.Errorf("delete guild %s: %w", id, err)
 		}
 		bctx.Dirty.Guild(id)
 	case objecttype.Player:
-		if _, err := tx.Exec(ctx, `DELETE FROM structs.player WHERE id = $1`, id); err != nil {
+		var guild, station *string
+		err := tx.QueryRow(ctx, `DELETE FROM structs.player WHERE id = $1 RETURNING guild_id, substation_id`, id).Scan(&guild, &station)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("delete player %s: %w", id, err)
 		}
+		bctx.Dirty.GuildMetrics(derefStr(guild))
+		bctx.Dirty.Substation(derefStr(station))
 		bctx.Dirty.Player(id)
 	case objecttype.Planet:
 		if _, err := tx.Exec(ctx, `DELETE FROM structs.planet WHERE id = $1`, id); err != nil {
 			return fmt.Errorf("delete planet %s: %w", id, err)
 		}
 	case objecttype.Struct:
+		if bctx.V024Active() {
+			// A sale also emits EventDelete before its terminal and clear
+			// statuses. Keep the hull until the receipt confirms retirement.
+			detail, err := json.Marshal(payload.Delete{ObjectID: id})
+			if err != nil {
+				return err
+			}
+			_, err = recordHull(ctx, tx, bctx, id, "delete", nil, nil, detail)
+			return err
+		}
 		if _, err := tx.Exec(ctx, structDeleteTombstoneSQL, id, bctx.Height); err != nil {
 			return fmt.Errorf("tombstone struct %s: %w", id, err)
 		}
@@ -185,7 +207,7 @@ const structDeleteTombstoneSQL = `
 UPDATE structs.struct
    SET is_destroyed    = TRUE,
        destroyed_block = COALESCE(destroyed_block, $2)
- WHERE id = $1`
+ WHERE id = $1 AND (is_destroyed IS NOT TRUE OR destroyed_block IS NULL)`
 
 func decodeDeleteObjectID(raw json.RawMessage) (string, error) {
 	raw = payload.UnwrapJSONString(raw)

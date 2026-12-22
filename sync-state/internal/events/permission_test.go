@@ -106,6 +106,7 @@ func TestDecodePermissionID_AllTypes(t *testing.T) {
 		"9":  "fleet",
 		"10": "provider",
 		"11": "agreement",
+		"12": "fleetDepot",
 	}
 	for prefix, want := range types {
 		d, _ := decodePermissionID(prefix + "-x@y@z")
@@ -116,7 +117,7 @@ func TestDecodePermissionID_AllTypes(t *testing.T) {
 }
 
 func TestDecodePermissionID_UnknownType(t *testing.T) {
-	// SQL CASE returns NULL for prefixes outside 0..11; we mirror that
+	// SQL CASE returns NULL for prefixes outside 0..12; we mirror that
 	// by leaving objectType empty.
 	d, _ := decodePermissionID("99-x@y@z")
 	if d.objectType != "" {

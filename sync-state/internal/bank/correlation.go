@@ -6,21 +6,74 @@ import (
 	"math/big"
 
 	"sync-state/internal/payload"
+	"sync-state/internal/protocol"
 	"sync-state/internal/rpc"
 )
+
+// DepositRefinedAlpha mints one Alpha and sends it from the module to
+// the player's vault before EventAlphaRefine. Consume each pair exactly
+// once, including when a wrapper groups more than one operation. Other
+// mints (e.g. guild tokens) and transfers are independent ledger entries.
+func verifyRefinements(group []rpc.Event, matches []bool) error {
+	const amount = "1000000ualpha"
+	module := protocol.ModuleAddress("structs")
+	var minted bool
+	transfer := -1
+	paid := make(map[string]bool)
+	for i, ev := range group {
+		switch ev.Type {
+		case "coinbase":
+			if findAttr(ev, "minter") == module && findAttr(ev, "amount") == amount {
+				if minted {
+					return fmt.Errorf("duplicate module mint")
+				}
+				minted = true
+			}
+		case "transfer":
+			if minted && findAttr(ev, "sender") == module && findAttr(ev, "amount") == amount {
+				if transfer >= 0 {
+					return fmt.Errorf("duplicate vault transfer")
+				}
+				transfer = i
+			}
+		case "structs.structs.EventAlphaRefine":
+			r, err := payload.DecodeRequired[payload.AlphaRefine](json.RawMessage(findAttr(ev, "eventAlphaRefineDetail")), "playerId", "primaryAddress", "amount", "vaultAddress")
+			if err != nil {
+				return err
+			}
+			if r.Amount != 1 || !playerIDPattern.MatchString(r.PlayerID) || r.PrimaryAddress == "" || paid[r.PlayerID] ||
+				transfer < 0 || findAttr(group[transfer], "recipient") != r.VaultAddress || r.VaultAddress != protocol.VaultAddress(r.PlayerID) {
+				return fmt.Errorf("missing or inconsistent minted transfer for %s", r.PlayerID)
+			}
+			paid[r.PlayerID] = true
+			matches[transfer] = true
+			minted, transfer = false, -1
+		}
+	}
+	if minted {
+		return fmt.Errorf("unmatched module mint")
+	}
+	return nil
+}
 
 // A group is already scoped to one execution phase, transaction and message.
 // Metadata absence stays distinct from message zero. Matching still requires
 // address, denomination and amount: one message can move several assets.
-func transferOverlap(ev rpc.Event, group []rpc.Event) (skipSent, skipReceived bool, err error) {
+func transferOverlap(ev rpc.Event, group []rpc.Event, id eventIdent, height int64) (skipSent, skipReceived bool, err error) {
 	amount, denom, ok := findAmount(ev)
 	if !ok || denom != "ualpha" {
 		return false, false, nil
 	}
 	sender, recipient := findAttr(ev, "sender"), findAttr(ev, "recipient")
+	// v0.24 receipts were paired to one exact transfer during grouping.
+	// An independent mint by another module must still credit its recipient.
+	skipReceived = id.refinement
 	for _, receipt := range group {
 		switch receipt.Type {
 		case "structs.structs.EventAlphaRefine":
+			if protocol.V024Active(id.ChainID, height) {
+				continue
+			}
 			p, err := payload.DecodeRequired[payload.AlphaRefine](json.RawMessage(findAttr(receipt, "eventAlphaRefineDetail")), "primaryAddress", "amount")
 			if err != nil {
 				return false, false, err
@@ -91,31 +144,6 @@ func transferOverlap(ev rpc.Event, group []rpc.Event) (skipSent, skipReceived bo
 		}
 	}
 	return skipSent, skipReceived, nil
-}
-
-func validatorSpender(group []rpc.Event, amount, denom string) (string, error) {
-	spender := ""
-	for _, ev := range group {
-		if ev.Type != "coin_spent" {
-			continue
-		}
-		match, err := containsCoin(ev, amount, denom)
-		if err != nil {
-			return "", err
-		}
-		if !match {
-			continue
-		}
-		candidate := findAttr(ev, "spender")
-		if candidate == "" || (spender != "" && spender != candidate) {
-			return "", fmt.Errorf("ambiguous validator self-delegation spender")
-		}
-		spender = candidate
-	}
-	if spender == "" {
-		return "", fmt.Errorf("validator self-delegation has no matching coin_spent")
-	}
-	return spender, nil
 }
 
 func redelegationOwner(group []rpc.Event, before int, validator string) (string, error) {

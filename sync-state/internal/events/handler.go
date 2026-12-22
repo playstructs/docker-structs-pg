@@ -41,6 +41,7 @@ type Handler interface {
 }
 
 func (b BlockContext) V022Active() bool { return protocol.V022Active(b.ChainID, b.Height) }
+func (b BlockContext) V024Active() bool { return protocol.V024Active(b.ChainID, b.Height) }
 
 // BlockContext carries everything a handler may need from the block being
 // processed. Helpers like NextPlanetActivitySeq are wired by the router at
@@ -55,6 +56,7 @@ func (b BlockContext) V022Active() bool { return protocol.V022Active(b.ChainID, 
 type BlockContext struct {
 	ChainID   string
 	Height    int64
+	BlockHash string
 	BlockTime time.Time
 	TipHeight int64
 
@@ -64,6 +66,8 @@ type BlockContext struct {
 	TxIndex    int
 	MsgIndex   int
 	EventIndex int
+	// Matched SDK transfer ordinal on depot shipment receipts only.
+	DepotPaymentIndex *int
 
 	// Helpers populated by the router. May be nil in tests that exercise
 	// handlers in isolation.
@@ -81,6 +85,12 @@ type BlockContext struct {
 	// authoritative entities they changed; the orchestrator recomputes the
 	// corresponding api_* rows after buffered authoritative writes flush.
 	Dirty *readmodel.Dirty
+
+	// Fleets coordinates visitor activity within one message or block phase.
+	Fleets *FleetActivity
+
+	// Work pairs operation receipts with authoritative snapshots during v0.24.
+	Work *WorkCoverage
 }
 
 // PositionPhase also preserves existing callers that only supply a transaction

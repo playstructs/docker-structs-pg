@@ -15,7 +15,7 @@ package events
 // The historical SYNC_STATE_OWN_* flags were retired with the cache.*
 // subsystem.
 func AllHandlers() []Handler {
-	return []Handler{
+	handlers := []Handler{
 		// v0.22 economy snapshots and complete event envelopes.
 		vaultAddressHandler{},
 		ownerReactorDiversityHandler{},
@@ -25,7 +25,7 @@ func AllHandlers() []Handler {
 		reactorStakeCapHandler{},
 		guildRankPurchaseHandler{},
 
-		// Phase 2 — entity handlers (13)
+		// Phase 2 — entity handlers (14)
 		allocationHandler{},
 		agreementHandler{},
 		deleteHandler{},
@@ -35,6 +35,7 @@ func AllHandlers() []Handler {
 		planetHandler{},
 		playerHandler{},
 		providerHandler{},
+		providerShortfallHandler{},
 		reactorHandler{},
 		structHandler{},
 		structTypeHandler{},
@@ -67,4 +68,7 @@ func AllHandlers() []Handler {
 		providerAddressHandler{},
 		guildBankAddressHandler{},
 	}
+	handlers = append(handlers, workHandlers()...)
+	handlers = append(handlers, fleetDepotHandlers()...)
+	return append(handlers, providerV024Handlers()...)
 }

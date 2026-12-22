@@ -45,6 +45,9 @@ func eventCoins(ev rpc.Event) ([]coin, error) {
 	seen := make(map[string]bool, len(ev.Attributes))
 	var amount string
 	for _, a := range ev.Attributes {
+		if a.Key == "authz_msg_index" {
+			continue // scoped by rpc.PositionEvent
+		}
 		if seen[a.Key] {
 			return nil, fmt.Errorf("duplicate %s attribute", a.Key)
 		}
@@ -60,6 +63,10 @@ func eventCoins(ev rpc.Event) ([]coin, error) {
 }
 
 func validateBankFields(ev rpc.Event) error {
+	return validateBankAddresses(ev, false, true)
+}
+
+func validateBankAddresses(ev rpc.Event, migrationTransfer, legacy bool) error {
 	var fields []string
 	switch ev.Type {
 	case "transfer":
@@ -83,7 +90,8 @@ func validateBankFields(ev rpc.Event) error {
 		// Testnet h=1907566 includes a successful transfer to the empty
 		// address. Preserve that recipient while still requiring its key.
 		value, present := lookupAttr(ev, name)
-		if !present || (value == "" && name != "recipient") {
+		allowEmpty := (legacy && name == "recipient") || (migrationTransfer && name == "sender")
+		if !present || (value == "" && !allowEmpty) {
 			return fmt.Errorf("missing %s attribute", name)
 		}
 	}

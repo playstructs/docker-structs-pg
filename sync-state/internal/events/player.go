@@ -62,11 +62,12 @@ ON CONFLICT (id) DO UPDATE
     OR structs.player.guild_rank                   IS DISTINCT FROM EXCLUDED.guild_rank
     OR structs.player.username                     IS DISTINCT FROM EXCLUDED.username
     OR structs.player.pfp                          IS DISTINCT FROM EXCLUDED.pfp
-    OR structs.player.pfp_client_render_attributes IS DISTINCT FROM EXCLUDED.pfp_client_render_attributes`
-
-// playerPrevGuildSelectSQL fetches the player's existing guild_id so we
-// can detect a change and propagate it to player_address.
-const playerPreviousProjectionDepsSQL = `SELECT guild_id, substation_id FROM structs.player WHERE id = $1`
+    OR structs.player.pfp_client_render_attributes IS DISTINCT FROM EXCLUDED.pfp_client_render_attributes
+ RETURNING OLD.id IS NULL, OLD.guild_id, OLD.substation_id,
+           OLD.primary_address IS DISTINCT FROM NEW.primary_address,
+           OLD.username IS DISTINCT FROM NEW.username,
+           OLD.guild_id IS DISTINCT FROM NEW.guild_id,
+           OLD.substation_id IS DISTINCT FROM NEW.substation_id`
 
 // playerAddressGuildPropagateSQL ports cache.UDPATE_ADDRESS_GUILD (note
 // the typo in the SQL function name; the trigger name is the canonical
@@ -92,23 +93,9 @@ func (playerHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, r
 		return fmt.Errorf("player: empty id")
 	}
 
-	var (
-		prevExists        bool
-		prevGuildPtr      *string
-		prevSubstationPtr *string
-	)
-	err = tx.QueryRow(ctx, playerPreviousProjectionDepsSQL, p.ID).Scan(&prevGuildPtr, &prevSubstationPtr)
-	switch {
-	case err == nil:
-		prevExists = true
-	case errors.Is(err, pgx.ErrNoRows):
-		// fresh player — UPDATE_ADDRESS_GUILD_ID never fired on
-		// INSERT in the dropped SQL trigger; we match that semantics.
-	default:
-		return fmt.Errorf("player prev guild id=%s: %w", p.ID, err)
-	}
-
-	if _, err := tx.Exec(ctx, playerUpsertSQL,
+	var prevGuild, prevStation *string
+	var created, primaryChanged, nameChanged, guildChanged, stationChanged bool
+	err = tx.QueryRow(ctx, playerUpsertSQL,
 		p.ID,
 		p.Index.Int64(),
 		payload.NullableText(p.Creator),
@@ -121,31 +108,35 @@ func (playerHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, r
 		payload.NullableText(p.Name),
 		payload.NullableText(p.PFP),
 		payload.NullableText(p.PFPClientRenderAttributes),
-	); err != nil {
+	).Scan(&created, &prevGuild, &prevStation, &primaryChanged, &nameChanged, &guildChanged, &stationChanged)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("player upsert id=%s: %w", p.ID, err)
 	}
 	if err := upsertPlayerObject(ctx, tx, p.ID, p.ID); err != nil {
 		return err
 	}
 
-	if prevExists {
-		prevGuild := derefStr(prevGuildPtr)
-		if prevGuild != p.GuildID {
-			if _, err := tx.Exec(ctx, playerAddressGuildPropagateSQL,
-				p.ID,
-				payload.NullableText(p.GuildID),
-			); err != nil {
-				return fmt.Errorf("player_address guild propagate player=%s prev=%q new=%q: %w",
-					p.ID, prevGuild, p.GuildID, err)
-			}
-		}
-		bctx.Dirty.Guild(prevGuild)
-		if prevSubstationPtr != nil {
-			bctx.Dirty.Substation(*prevSubstationPtr)
+	if !created && guildChanged {
+		if _, err := tx.Exec(ctx, playerAddressGuildPropagateSQL, p.ID, payload.NullableText(p.GuildID)); err != nil {
+			return fmt.Errorf("player_address guild propagate player=%s prev=%q new=%q: %w",
+				p.ID, derefStr(prevGuild), p.GuildID, err)
 		}
 	}
-	bctx.Dirty.Player(p.ID)
-	bctx.Dirty.Guild(p.GuildID)
-	bctx.Dirty.Substation(p.SubstationID)
+	if created || primaryChanged {
+		bctx.Dirty.Player(p.ID)
+		bctx.Dirty.Address(p.PrimaryAddress)
+	} else if nameChanged || guildChanged {
+		bctx.Dirty.PlayerLabel(p.ID)
+	}
+	// A move can change a guild's set of distinct shared stations even
+	// when the player remains a member of the same guild.
+	if created || guildChanged || stationChanged {
+		bctx.Dirty.GuildMetrics(derefStr(prevGuild))
+		bctx.Dirty.GuildMetrics(p.GuildID)
+	}
+	if created || stationChanged {
+		bctx.Dirty.Substation(derefStr(prevStation))
+		bctx.Dirty.Substation(p.SubstationID)
+	}
 	return nil
 }

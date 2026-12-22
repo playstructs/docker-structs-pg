@@ -111,7 +111,7 @@ New checks:
 | Check | What it catches |
 |-------|-----------------|
 | `ordered_timeseries_monotonic` | `block_height` going backwards in ledger, planet_activity, stat_* |
-| `ledger_balance_sanity` | Negative net balances per address/denom |
+| `ledger_balance_sanity` | Negative base-unit balances per address/denom or missing staking pool entries |
 
 Manual ordered-table spot checks:
 

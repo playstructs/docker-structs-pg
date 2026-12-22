@@ -116,11 +116,12 @@ SELECT COUNT(*) AS inversions FROM (
 ) inv WHERE prev_h IS NOT NULL AND block_height < prev_h;
 
 \echo
-\echo === GATE 4: ledger balance sanity (per-address/denom net) ===
+\echo === GATE 4: ledger balance sanity (per-address/denom net in base units) ===
 WITH bal AS (
   SELECT address, denom,
-         SUM(CASE direction WHEN 'credit' THEN amount ELSE -amount END) AS net
+         SUM(CASE direction WHEN 'credit' THEN amount_p ELSE -amount_p END) AS net
     FROM structs.ledger
+   WHERE NOT structs.is_depot_struct(denom,action)
    GROUP BY address, denom
 )
 SELECT COUNT(*) FILTER (WHERE net < 0) AS negative_balances,
@@ -133,8 +134,12 @@ SELECT COUNT(*) FILTER (WHERE net < 0) AS negative_balances,
 \echo --- if any negative, show them ---
 WITH bal AS (
   SELECT address, denom,
-         SUM(CASE direction WHEN 'credit' THEN amount ELSE -amount END) AS net
+         SUM(CASE direction WHEN 'credit' THEN amount_p ELSE -amount_p END) AS net
     FROM structs.ledger
+   WHERE NOT structs.is_depot_struct(denom,action)
    GROUP BY address, denom
 )
 SELECT * FROM bal WHERE net < 0 ORDER BY net LIMIT 25;
+
+-- A positive balance alone cannot establish complete staking history.
+SELECT count(*) AS missing_staking_legs FROM sync_state.staking_ledger_gaps;

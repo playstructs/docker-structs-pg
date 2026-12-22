@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -56,6 +57,15 @@ func (guildRankPermissionHandler) Handle(ctx context.Context, tx pgx.Tx, bctx Bl
 				p.ObjectID, p.GuildID, p.Permissions.Int64(), err)
 		}
 		return nil
+	}
+	if bctx.V024Active() {
+		if strings.HasPrefix(p.ObjectID, "5-") {
+			return fmt.Errorf("guild_rank_permission: retired struct grant %q", p.ObjectID)
+		}
+		if strings.HasPrefix(p.ObjectID, "12-") && (!depotIDPattern.MatchString(p.ObjectID) ||
+			"0-"+p.ObjectID[3:] != p.GuildID || (p.Permissions != 16 && p.Permissions != 1024)) {
+			return fmt.Errorf("guild_rank_permission: invalid depot grant %q", p.ObjectID)
+		}
 	}
 	if _, err := tx.Exec(ctx, guildRankPermissionUpsertSQL,
 		p.ObjectID, p.GuildID, p.Permissions.Int64(), p.Rank.PgValue(),

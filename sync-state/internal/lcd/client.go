@@ -5,6 +5,7 @@ package lcd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,10 @@ type Client struct {
 	BaseURL string
 	HTTP    *http.Client
 }
+
+// ErrUnavailable allows ingest to retry a lagging or temporarily unavailable
+// gateway with its existing bounded backoff. Bad snapshots remain fatal.
+var ErrUnavailable = errors.New("LCD temporarily unavailable")
 
 func (c Client) get(ctx context.Context, path string, height int64, out any) error {
 	if c.HTTP == nil {
@@ -34,10 +39,21 @@ func (c Client) get(ctx context.Context, path string, height int64, out any) err
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%w: request timed out at height %d", ErrUnavailable, height)
+		}
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		// The Cosmos SDK rejects future heights before returning height
+		// headers. Do not retry arbitrary 400s, e.g. pruned history.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		lagging := height > 0 && strings.Contains(string(body), "cannot query with height in the future")
+		unavailable := resp.StatusCode >= 500 && !strings.Contains(string(body), "failed to load state at height")
+		if lagging || unavailable || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests {
+			return fmt.Errorf("%w: %s: HTTP %d at height %d", ErrUnavailable, path, resp.StatusCode, height)
+		}
 		return fmt.Errorf("LCD %s: HTTP %d at height %d", path, resp.StatusCode, height)
 	}
 	if height > 0 {

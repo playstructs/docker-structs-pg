@@ -16,4 +16,5 @@ type Struct struct {
 	LocationID     string  `json:"locationId"`
 	OperatingAmbit string  `json:"operatingAmbit"`
 	Slot           JSONInt `json:"slot"`
+	BuildOpening   Raw     `json:"buildOpening"`
 }

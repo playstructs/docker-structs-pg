@@ -83,10 +83,11 @@ type Config struct {
 
 	// `sync-state verify` knobs. Surfaced on Config so the top-level
 	// flag parser owns them; verify reads them directly.
-	VerifyErrorsOnly  bool
-	VerifyWriteReport bool
-	VerifyJSON        bool
-	VerifyLagWarn     int64
+	VerifyErrorsOnly   bool
+	VerifyWriteReport  bool
+	VerifyV024Snapshot bool
+	VerifyJSON         bool
+	VerifyLagWarn      int64
 
 	// `sync-state reprocess-errors` knobs. Same rationale as verify.
 	ReprocessCompositeKey string
@@ -217,6 +218,8 @@ func LoadConfig(args []string) Config {
 		"verify: run only the handler_errors_unresolved check")
 	fs.BoolVar(&cfg.VerifyWriteReport, "write-report", true,
 		"verify: persist results to sync_state.verification_report")
+	fs.BoolVar(&cfg.VerifyV024Snapshot, "v024-snapshot", false,
+		"verify: compare the indexed production clock and depots to height-pinned LCD after activation")
 	fs.BoolVar(&cfg.VerifyJSON, "json", false,
 		"verify: emit results as JSON instead of text")
 	fs.Int64Var(&cfg.VerifyLagWarn, "lag-warn", 5,

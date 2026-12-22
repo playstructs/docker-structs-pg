@@ -20,10 +20,14 @@ func NativeChanges(finalize []rpc.Event, txs []rpc.TxResult) (staking.Changes, e
 	type scope struct {
 		phase   rpc.ExecutionPhase
 		tx, msg int
+		authz   string
 	}
 	groups := make(map[scope][]rpc.Event)
 	for _, p := range ordered {
-		key := scope{p.Phase, p.TxIndex, p.MsgIndex}
+		if p.TxIndex >= 0 && txs[p.TxIndex].Code != 0 {
+			continue
+		}
+		key := scope{p.Phase, p.TxIndex, p.MsgIndex, p.AuthzPath}
 		group := groups[key]
 		ev := p.Event
 		var address string
@@ -51,7 +55,7 @@ func NativeChanges(finalize []rpc.Event, txs []rpc.TxResult) (staking.Changes, e
 			if err != nil || len(coins) != 1 || coins[0].denom != "ualpha" {
 				return changes, fmt.Errorf("native validator creation needs one ualpha self-delegation")
 			}
-			address, err = validatorSpender(group, coins[0].amount, coins[0].denom)
+			address, _, err = stakingDeposit(group, ev, coins[0])
 			if err != nil {
 				return changes, err
 			}

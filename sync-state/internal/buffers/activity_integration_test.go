@@ -152,7 +152,10 @@ func TestDeferredStatsKeepActivityAtBlockBoundary(t *testing.T) {
 	now := time.Date(2026, 11, 7, 0, 0, 0, 0, time.UTC)
 	b := New()
 	for i := int64(1); i <= 2; i++ {
-		b.StatStructHealth = append(b.StatStructHealth, StatRow{Time: now.Add(time.Duration(i) * time.Second), ObjectIndex: 999910009, Value: "42", BlockHeight: i})
+		row := StatRow{Time: now.Add(time.Duration(i) * time.Second), ObjectIndex: 999910009, Value: "42", BlockHeight: i}
+		b.StatStructHealth = append(b.StatStructHealth, row)
+		row.Value = "41"
+		b.StatStructHealth = append(b.StatStructHealth, row)
 		b.PlanetActivity = append(b.PlanetActivity, PlanetActivityRow{Time: now, PlanetID: planet, Category: "shield_change", Detail: json.RawMessage(`{}`), BlockHeight: i})
 		if _, err := b.FlushBlock(ctx, tx); err != nil {
 			t.Fatal(err)
@@ -169,10 +172,13 @@ func TestDeferredStatsKeepActivityAtBlockBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	var heights []int64
-	if err := tx.QueryRow(ctx, `SELECT array_agg(block_height ORDER BY time) FROM structs.stat_struct_health WHERE object_index=999910009`).Scan(&heights); err != nil {
+	var order []int32
+	if err := tx.QueryRow(ctx, `SELECT array_agg(block_height ORDER BY time,value DESC),
+        array_agg(sample_order ORDER BY time,value DESC)
+        FROM structs.stat_struct_health WHERE object_index=999910009`).Scan(&heights, &order); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(heights, []int64{1, 2}) || b.statsLen() != 0 {
-		t.Fatalf("flushed heights=%v buffered=%d", heights, b.statsLen())
+	if !reflect.DeepEqual(heights, []int64{1, 1, 2, 2}) || !reflect.DeepEqual(order, []int32{0, 1, 0, 1}) || b.statsLen() != 0 {
+		t.Fatalf("flushed heights=%v order=%v buffered=%d", heights, order, b.statsLen())
 	}
 }

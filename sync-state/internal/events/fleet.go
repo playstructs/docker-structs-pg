@@ -164,53 +164,98 @@ func emitFleetMoveActivity(ctx context.Context, tx pgx.Tx, bctx BlockContext, p 
 	return nil
 }
 
-// fleetMoveListSQL walks the per-planet linked list of "away" fleets
-// starting from the queue head (location_list_forward = ”). Mirrors
-// the WITH RECURSIVE in PLANET_ACTIVITY_FLEET_MOVE. We do this only
-// when fleet_status='away' and we're emitting either side of a move.
+// FleetActivity holds only the current operation. A move can commit before
+// the former tail or the promoted head. Keep the original activity slots and
+// enrich them from the final links before the next message can move a fleet.
+type FleetActivity struct {
+	moves     []fleetMove
+	initiated map[string]string // planet -> new raid head announced by this operation
+}
+
+type fleetMove struct {
+	row     int
+	fleetID string
+}
+
+type fleetMoveDetail struct {
+	FleetID string   `json:"fleet_id"`
+	Status  string   `json:"fleet_status"`
+	Queue   []string `json:"fleet_list,omitempty"`
+}
+
+// Resolve all affected queues together. Only walk reciprocal links on the
+// same planet. A head has no predecessor and every descendant has exactly
+// one, so a corrupt disconnected cycle cannot be entered from the head.
 const fleetMoveListSQL = `
-WITH RECURSIVE r_fleets AS (
-    SELECT id, location_list_backward
+WITH RECURSIVE visitors AS (
+    SELECT location_id, id, location_list_backward, 1 AS depth
       FROM structs.fleet
-     WHERE location_id = $1 AND location_list_forward = '' AND status = 'away'
-    UNION
-    SELECT e.id, e.location_list_backward
-      FROM structs.fleet e
-      JOIN r_fleets s ON s.location_list_backward = e.id
+     WHERE location_id = ANY($1::varchar[]) AND location_type = 'planet'
+       AND status = 'away' AND coalesce(location_list_forward, '') = '' AND id <> ''
+    UNION ALL
+    SELECT f.location_id, f.id, f.location_list_backward, v.depth + 1
+      FROM visitors v JOIN structs.fleet f
+        ON f.id = nullif(v.location_list_backward, '') AND f.location_list_forward = v.id
+       AND f.location_id = v.location_id AND f.location_type = 'planet' AND f.status = 'away'
 )
-SELECT COALESCE(array_agg(id), ARRAY[]::varchar[]) FROM r_fleets`
+SELECT location_id, array_agg(id ORDER BY depth, id) FROM visitors GROUP BY location_id`
+
+func (f *FleetActivity) Finish(ctx context.Context, tx pgx.Tx, buf *buffers.Buffer) error {
+	clear(f.initiated)
+	if len(f.moves) == 0 {
+		return nil
+	}
+	planets := make([]string, len(f.moves))
+	for i, m := range f.moves {
+		planets[i] = buf.PlanetActivity[m.row].PlanetID
+	}
+	rows, err := tx.Query(ctx, fleetMoveListSQL, planets)
+	if err != nil {
+		return fmt.Errorf("fleet_list lookup: %w", err)
+	}
+	defer rows.Close()
+	queues := make(map[string][]string, len(planets))
+	for rows.Next() {
+		var planet string
+		var queue []string
+		if err := rows.Scan(&planet, &queue); err != nil {
+			return err
+		}
+		queues[planet] = queue
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, m := range f.moves {
+		row := &buf.PlanetActivity[m.row]
+		row.Detail = payload.MustMarshal(fleetMoveDetail{FleetID: m.fleetID, Status: "away", Queue: queues[row.PlanetID]})
+	}
+	f.moves = f.moves[:0]
+	return nil
+}
 
 func emitFleetMoveSide(ctx context.Context, tx pgx.Tx, bctx BlockContext, fleetID, planetID, status, category string) error {
 	if planetID == "" {
-		// nothing to anchor the activity on (NEW.location_id may be
-		// empty if the fleet was just removed). SQL would NOT NULL-trip;
-		// we skip cleanly.
 		return nil
 	}
-	detail := map[string]any{
-		"fleet_id":     fleetID,
-		"fleet_status": status,
-	}
-	if status == "away" {
-		var ids []string
-		if err := tx.QueryRow(ctx, fleetMoveListSQL, planetID).Scan(&ids); err != nil {
-			return fmt.Errorf("fleet_list lookup planet=%s: %w", planetID, err)
-		}
-		if len(ids) > 0 {
-			detail["fleet_list"] = ids
-		}
-	}
-	detailJSON, err := json.Marshal(detail)
-	if err != nil {
-		return fmt.Errorf("detail marshal: %w", err)
-	}
-	bctx.Buf.PlanetActivity = append(bctx.Buf.PlanetActivity, buffers.PlanetActivityRow{
+	row := buffers.PlanetActivityRow{
 		Time:        bctx.BlockTime.UTC(),
 		PlanetID:    planetID,
 		Category:    category,
-		Detail:      detailJSON,
 		BlockHeight: bctx.Height,
-	})
+	}
+	if status != "away" {
+		row.Detail = payload.MustMarshal(fleetMoveDetail{FleetID: fleetID, Status: status})
+		bctx.Buf.PlanetActivity = append(bctx.Buf.PlanetActivity, row)
+		return nil
+	}
+	m := fleetMove{row: len(bctx.Buf.PlanetActivity), fleetID: fleetID}
+	bctx.Buf.PlanetActivity = append(bctx.Buf.PlanetActivity, row)
+	if bctx.Fleets == nil {
+		// Isolated handler calls have no message boundary.
+		return (&FleetActivity{moves: []fleetMove{m}}).Finish(ctx, tx, bctx.Buf)
+	}
+	bctx.Fleets.moves = append(bctx.Fleets.moves, m)
 	return nil
 }
 

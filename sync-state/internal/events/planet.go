@@ -25,8 +25,8 @@ INSERT INTO structs.planet (
     id, max_ore, creator, owner, map,
     space_slots, air_slots, land_slots, water_slots,
     status, location_list_start, location_list_end,
-    sector, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
+    sector, location_list_count, location_list_extra, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW(), NOW())
 ON CONFLICT (id) DO UPDATE
    SET sector              = EXCLUDED.sector,
        owner               = EXCLUDED.owner,
@@ -34,13 +34,17 @@ ON CONFLICT (id) DO UPDATE
        status              = EXCLUDED.status,
        location_list_start = EXCLUDED.location_list_start,
        location_list_end   = EXCLUDED.location_list_end,
+       location_list_count = EXCLUDED.location_list_count,
+       location_list_extra = EXCLUDED.location_list_extra,
        updated_at          = NOW()
  WHERE structs.planet.sector IS DISTINCT FROM EXCLUDED.sector
     OR structs.planet.owner               IS DISTINCT FROM EXCLUDED.owner
     OR structs.planet.map                 IS DISTINCT FROM EXCLUDED.map
     OR structs.planet.status              IS DISTINCT FROM EXCLUDED.status
     OR structs.planet.location_list_start IS DISTINCT FROM EXCLUDED.location_list_start
-    OR structs.planet.location_list_end   IS DISTINCT FROM EXCLUDED.location_list_end`
+    OR structs.planet.location_list_end   IS DISTINCT FROM EXCLUDED.location_list_end
+    OR structs.planet.location_list_count IS DISTINCT FROM EXCLUDED.location_list_count
+    OR structs.planet.location_list_extra IS DISTINCT FROM EXCLUDED.location_list_extra`
 
 // planetNameUpdateSQL matches the SQL handler exactly: only update when
 // chain sent a non-empty name AND it differs from existing.
@@ -51,7 +55,7 @@ UPDATE structs.planet
  WHERE id = $1
    AND name IS DISTINCT FROM $2`
 
-func (planetHandler) Handle(ctx context.Context, tx pgx.Tx, _ BlockContext, raw json.RawMessage) error {
+func (planetHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw json.RawMessage) error {
 	p, err := payload.Decode[payload.Planet](raw)
 	if err != nil {
 		return err
@@ -64,8 +68,21 @@ func (planetHandler) Handle(ctx context.Context, tx pgx.Tx, _ BlockContext, raw 
 	default:
 		return fmt.Errorf("planet: invalid sector %d", p.Sector.Int64())
 	}
+	if bctx.V024Active() && (p.LocationListLast == nil || p.LocationListCount == nil || p.LocationListExtra == nil) {
+		return fmt.Errorf("planet: incomplete visitor queue for %s", p.ID)
+	}
+	if p.LocationListLast != nil {
+		p.LocationListEnd = *p.LocationListLast
+	}
+	var count, extra any
+	if p.LocationListCount != nil {
+		count = p.LocationListCount.PgValue()
+	}
+	if p.LocationListExtra != nil {
+		extra = p.LocationListExtra.PgValue()
+	}
 	mapJSON := buildAmbitMap(p.Space, p.Air, p.Land, p.Water)
-	if _, err := tx.Exec(ctx, planetUpsertSQL,
+	if err := upsertWorkTarget(ctx, tx, bctx, planetUpsertSQL, p.ID, p.LocationListStart, 0, p.RaidOpening,
 		p.ID,
 		p.MaxOre.Int64(),
 		payload.NullableText(p.Creator),
@@ -78,7 +95,7 @@ func (planetHandler) Handle(ctx context.Context, tx pgx.Tx, _ BlockContext, raw 
 		payload.NullableText(p.Status),
 		payload.NullableText(p.LocationListStart),
 		payload.NullableText(p.LocationListEnd),
-		p.Sector.Int64(),
+		p.Sector.Int64(), count, extra,
 	); err != nil {
 		return fmt.Errorf("planet upsert id=%s: %w", p.ID, err)
 	}

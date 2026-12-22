@@ -4,7 +4,6 @@ package events
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -145,7 +144,6 @@ func TestHandler_PlanetAttribute_ViewWorkReadsPlanetOreClock(t *testing.T) {
 	conn := connect(t)
 	inTx(t, conn, func(tx pgx.Tx) {
 		ctx := context.Background()
-		requirePlanetOreClockViews(t, tx)
 		suppressTriggers(t, tx)
 
 		seedOreClockMineFixture(t, tx)
@@ -164,6 +162,7 @@ func TestHandler_PlanetAttribute_ViewWorkReadsPlanetOreClock(t *testing.T) {
 			t.Fatalf("leftover struct attr 3: %v", err)
 		}
 
+		refreshLegacyWork(t, tx)
 		var blockStart int64
 		if err := tx.QueryRow(ctx,
 			`SELECT block_start FROM view.work
@@ -192,7 +191,6 @@ func TestHandler_StructAttribute_OreClockDeleteDoesNotResurrect(t *testing.T) {
 	conn := connect(t)
 	inTx(t, conn, func(tx pgx.Tx) {
 		ctx := context.Background()
-		requirePlanetOreClockViews(t, tx)
 		suppressTriggers(t, tx)
 
 		seedOreClockMineFixture(t, tx)
@@ -219,6 +217,7 @@ func TestHandler_StructAttribute_OreClockDeleteDoesNotResurrect(t *testing.T) {
 			t.Errorf("leftover struct attr 3 val=%d want 0", leftoverVal)
 		}
 
+		refreshLegacyWork(t, tx)
 		var blockStart int64
 		if err := tx.QueryRow(ctx,
 			`SELECT block_start FROM view.work
@@ -236,16 +235,12 @@ func TestHandler_StructAttribute_OreClockDeleteDoesNotResurrect(t *testing.T) {
 	})
 }
 
-func requirePlanetOreClockViews(t *testing.T, tx pgx.Tx) {
+// The public view now reads a materialized work list. Exercise the same
+// refresh as a legacy writer instead of looking for SQL text in the view.
+func refreshLegacyWork(t *testing.T, tx pgx.Tx) {
 	t.Helper()
-	var def string
-	err := tx.QueryRow(context.Background(),
-		`SELECT pg_get_viewdef('view.work'::regclass)`).Scan(&def)
-	if err != nil {
-		t.Skipf("view.work missing: %v", err)
-	}
-	if !strings.Contains(def, "'12-'") {
-		t.Skip("view.work has not applied view-work-20260824-planet-ore-clocks (no '12-' planet clock lookup)")
+	if _, err := tx.Exec(context.Background(), `SELECT * FROM structs.api_work_refresh_full(4795999,now(),false)`); err != nil {
+		t.Fatal(err)
 	}
 }
 

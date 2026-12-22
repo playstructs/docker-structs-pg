@@ -1,6 +1,7 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"sync-state/internal/buffers"
 	"sync-state/internal/objecttype"
 	"sync-state/internal/payload"
+	"sync-state/internal/protocol"
+	"sync-state/internal/rpc"
 )
 
 // gridHandler ports cache.handle_event_grid
@@ -97,6 +100,9 @@ func (gridHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw
 	subIdx, objTypeID, objIndex, err := parseGridAttributeID(p.AttributeID)
 	if err != nil {
 		if errors.Is(err, errGridAttrMissingParts) {
+			if p.AttributeID == "2-" && historicalGridOrphan(bctx, raw) {
+				return nil
+			}
 			return fmt.Errorf("%w: grid: %v", ErrSkipWithWarn, err)
 		}
 		return fmt.Errorf("grid: %w", err)
@@ -111,7 +117,7 @@ func (gridHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw
 			if err := writeGridStat(bctx, subIdx, objTypeID, objIndex, 0); err != nil {
 				return fmt.Errorf("grid stat (delete branch) id=%s: %w", p.AttributeID, err)
 			}
-			bctx.Dirty.GridObject(strconv.Itoa(objTypeID) + "-" + strconv.Itoa(objIndex))
+			markGridChange(bctx, subIdx, objTypeID, strconv.Itoa(objTypeID)+"-"+strconv.Itoa(objIndex))
 		}
 		return nil
 	}
@@ -146,9 +152,59 @@ func (gridHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw
 		if err := writeGridStat(bctx, subIdx, objTypeID, objIndex, val); err != nil {
 			return fmt.Errorf("grid stat (upsert branch) id=%s: %w", p.AttributeID, err)
 		}
-		bctx.Dirty.GridObject(rawObjectID)
+		markGridChange(bctx, subIdx, objTypeID, rawObjectID)
 	}
 	return nil
+}
+
+func markGridChange(b BlockContext, subIdx, objTypeID int, id string) {
+	// The work projection has its own grid triggers. Only these attributes
+	// contribute to the player-group aggregates in both protocol eras.
+	switch objTypeID {
+	case int(objecttype.Player):
+		switch subIdx {
+		case 2: // capacity
+			b.Dirty.GridObject(id)
+		case 3, 4: // load and structsLoad
+			b.Dirty.StructsLoad(id)
+		}
+	case int(objecttype.Substation):
+		switch subIdx {
+		case 3: // load
+			b.Dirty.Substation(id)
+		case 6: // connectionCapacity
+			b.Dirty.GridObject(id)
+		}
+	}
+}
+
+// An allocation without a destination left one ownerless capacity key in
+// testnet genesis. The v0.17.0 keeper pruned it and emitted a zero. Neither
+// receipt belongs to an object or its capacity history. Keep warning on any
+// other malformed key, including a recurrence on this chain.
+func historicalGridOrphan(b BlockContext, raw json.RawMessage) bool {
+	if b.ChainID != protocol.TestnetChainID || b.TxIndex != -1 || b.MsgIndex != -1 {
+		return false
+	}
+	var value string
+	switch {
+	case b.Height == 1 && b.Phase == rpc.BeginBlock && b.EventIndex == 1179 &&
+		b.BlockHash == "42D10A3B589218FE043F5EE26FB9ACE9032FAF8F0D5D3BEBEB15E7BA34F63EEF":
+		value = "840000"
+	case b.Height == 867678 && b.Phase == rpc.PreBlock && b.EventIndex == 2 &&
+		b.BlockHash == "C52A5967418561A2CDF54FA2075F1F623DB70A843FDF8EA6EA5A3E67A7C0A9B7":
+		value = "0"
+	default:
+		return false
+	}
+	// A struct decode alone would ignore additional or duplicate keys.
+	var compact bytes.Buffer
+	if json.Compact(&compact, raw) != nil {
+		return false
+	}
+	s := compact.String()
+	return s == `{"attributeId":"2-","value":"`+value+`"}` ||
+		s == `{"value":"`+value+`","attributeId":"2-"}`
 }
 
 // errGridAttrMissingParts indicates the attributeId has one or more empty

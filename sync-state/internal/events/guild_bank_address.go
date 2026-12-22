@@ -51,11 +51,15 @@ func (guildBankAddressHandler) Handle(ctx context.Context, tx pgx.Tx, bctx Block
 	if err != nil && err != pgx.ErrNoRows {
 		return fmt.Errorf("guild_bank_address previous guild pool=%s: %w", p.BankCollateralPool, err)
 	}
-	if _, err := tx.Exec(ctx, guildBankAddressUpsertSQL,
+	tag, err := tx.Exec(ctx, guildBankAddressUpsertSQL,
 		p.BankCollateralPool,
 		p.GuildID,
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("guild_bank_address upsert guild=%s: %w", p.GuildID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil
 	}
 	if previous != nil {
 		bctx.Dirty.Guild(*previous)

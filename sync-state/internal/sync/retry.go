@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"sync-state/internal/lcd"
 )
 
 // isTransientInfraErr reports whether err looks like a recoverable
@@ -53,6 +55,9 @@ func isTransientInfraErr(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if errors.Is(err, lcd.ErrUnavailable) {
+		return true
+	}
 
 	var sysErr syscall.Errno
 	if errors.As(err, &sysErr) {
@@ -93,6 +98,8 @@ func isTransientInfraErr(err error) bool {
 	// classification fails.
 	s := err.Error()
 	switch {
+	case strings.Contains(s, "conn closed"):
+		return true
 	case strings.Contains(s, "connection refused"):
 		return true
 	case strings.Contains(s, "connection reset"):

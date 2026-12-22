@@ -5,13 +5,15 @@ import (
 	"time"
 
 	"sync-state/internal/buffers"
+	"sync-state/internal/ibc"
+	"sync-state/internal/protocol"
 	"sync-state/internal/rpc"
 )
 
 // ProcessBlock is the Go port of cache.PROCESS_BLOCK_LEDGER. It walks the
 // finalize_block events and each tx's events in order, pushing
 // structs.ledger / structs.defusion rows for the 10 bank/staking event
-// types into buf. Rows are flushed by the orchestrator via
+// types and matched depot shipments into buf. Rows are flushed via
 // buf.Flush(ctx, tx) at end-of-block / end-of-window.
 //
 // All rows use height/blockTime instead of NOW(), matching the
@@ -29,27 +31,113 @@ func ProcessBlock(
 	finalize []rpc.Event,
 	txResults []rpc.TxResult,
 ) error {
-	ordered, err := rpc.OrderedEvents(finalize, txResults)
+	block, err := MatchBlock(chainID, height, finalize, txResults)
 	if err != nil {
 		return err
+	}
+	return block.Process(buf, blockTime)
+}
+
+// MatchedBlock shares the original ordering and verified bank links across
+// event dispatch, settlement projection and ledger processing.
+type MatchedBlock struct {
+	Ordered []rpc.PositionedEvent
+	Packets ibc.Matches
+	chainID string
+	height  int64
+	trades  map[int]*depotTrade
+	results []rpc.TxResult
+}
+
+func MatchBlock(chainID string, height int64, finalize []rpc.Event, txResults []rpc.TxResult) (*MatchedBlock, error) {
+	ordered, err := rpc.OrderedEvents(finalize, txResults)
+	if err != nil {
+		return nil, err
+	}
+	block := &MatchedBlock{Ordered: ordered, chainID: chainID, height: height, results: txResults}
+	if protocol.V024Active(chainID, height) {
+		block.trades, err = matchDepotTrades(ordered, txResults)
+		if err != nil {
+			return nil, err
+		}
+	}
+	block.Packets = ibc.MatchBlock(chainID, height, txResults)
+	return block, nil
+}
+
+// DepotPaymentIndex returns the original bank event ordinal for a shipment.
+func (block *MatchedBlock) DepotPaymentIndex(i int) *int {
+	if trade := block.trades[i]; trade != nil && block.Ordered[i].Event.Type != "transfer" {
+		return &trade.paymentIndex
+	}
+	return nil
+}
+
+func (block *MatchedBlock) Process(buf *buffers.Buffer, blockTime time.Time) error {
+	ordered, trades := block.Ordered, block.trades
+	chainID, height := block.chainID, block.height
+	var migration map[int]bool
+	if height == protocol.V024TestnetHeight && protocol.V024Active(chainID, height) {
+		var err error
+		migration, err = migrationTransfers(ordered)
+		if err != nil {
+			return err
+		}
 	}
 	type scope struct {
 		phase   rpc.ExecutionPhase
 		tx, msg int
+		authz   string
 	}
 	groups := make(map[scope][]rpc.Event)
 	indices := make([]int, len(ordered))
+	v024 := protocol.V024Active(chainID, height)
+	var refinements map[scope][]bool
 	for i, p := range ordered {
-		key := scope{p.Phase, p.TxIndex, p.MsgIndex}
+		key := scope{p.Phase, p.TxIndex, p.MsgIndex, p.AuthzPath}
+		if v024 && p.Event.Type == "structs.structs.EventAlphaRefine" {
+			if p.TxIndex >= 0 && block.results[p.TxIndex].Code != 0 {
+				// A failed message's receipt cannot suppress a fee transfer.
+				continue
+			}
+			if p.TxIndex < 0 || p.MsgIndex < 0 {
+				return fmt.Errorf("refinement missing transaction or message coordinate")
+			}
+			if refinements == nil {
+				refinements = make(map[scope][]bool)
+			}
+			refinements[key] = nil
+		}
 		indices[i] = len(groups[key])
 		groups[key] = append(groups[key], p.Event)
 	}
+	for key := range refinements {
+		refinements[key] = make([]bool, len(groups[key]))
+		if err := verifyRefinements(groups[key], refinements[key]); err != nil {
+			return fmt.Errorf("refinement tx=%d msg=%d: %w", key.tx, key.msg, err)
+		}
+	}
 	for i, p := range ordered {
 		if !IsBankEventType(p.Event.Type) {
+			if trade := trades[i]; trade != nil {
+				trade.appendShipment(buf, chainID, height, blockTime, p)
+			}
 			continue
 		}
-		key := scope{p.Phase, p.TxIndex, p.MsgIndex}
+		// Fees survive a failed transaction. Staking operations do not.
+		if p.TxIndex >= 0 && block.results[p.TxIndex].Code != 0 && isStakingEvent(p.Event.Type) {
+			continue
+		}
+		key := scope{p.Phase, p.TxIndex, p.MsgIndex, p.AuthzPath}
 		id := eventIdent{ChainID: chainID, TxIndex: p.TxIndex, EventIndex: p.EventIndex, CorrelationIndex: indices[i]}
+		id.migrationTransfer = p.Phase == rpc.PreBlock && migration[p.EventIndex]
+		id.depotTrade = trades[i] != nil
+		if p.Event.Type == "transfer" && p.Phase == rpc.Transaction {
+			id.packet = block.Packets.Bank(p.TxIndex, p.EventIndex)
+			if matches := refinements[key]; matches != nil {
+				id.refinement = matches[id.CorrelationIndex]
+			}
+		}
 		if err := processEvent(buf, height, blockTime, id, p.Event, groups[key]); err != nil {
 			return fmt.Errorf("phase=%d tx=%d event=%d %s: %w", p.Phase, p.TxIndex, p.EventIndex, p.Event.Type, err)
 		}
@@ -60,8 +148,14 @@ func ProcessBlock(
 // ProcessBuffer retains the original stream and coordinates, just like ingest.
 func ProcessBuffer(buf *buffers.Buffer, blockTime time.Time, chainID string, evBuf EventBuffer) error {
 	txs := make([]rpc.TxResult, len(evBuf.Txs))
+	if protocol.V024Active(chainID, evBuf.Height) && len(evBuf.TxCodes) != len(txs) {
+		return fmt.Errorf("bank event buffer missing transaction results")
+	}
 	for i, evs := range evBuf.Txs {
 		txs[i].Events = evs
+		if i < len(evBuf.TxCodes) {
+			txs[i].Code = evBuf.TxCodes[i]
+		}
 	}
 	return ProcessBlock(buf, evBuf.Height, blockTime, chainID, evBuf.Finalize, txs)
 }
@@ -73,8 +167,22 @@ func processEvent(buf *buffers.Buffer, height int64, t time.Time, id eventIdent,
 	if err != nil {
 		return err
 	}
-	if err := validateBankFields(event); err != nil {
+	if err := validateBankAddresses(event, id.migrationTransfer, !protocol.V024Active(id.ChainID, height)); err != nil {
 		return err
+	}
+	switch event.Type {
+	case "delegate", "create_validator", "complete_unbonding":
+		if len(coins) == 0 && event.Type == "complete_unbonding" {
+			return nil // empty or fully slashed completion
+		}
+		if len(coins) != 1 || coins[0].denom != "ualpha" {
+			return fmt.Errorf("expected one positive native staking amount")
+		}
+		before := group[:id.CorrelationIndex]
+		if event.Type == "complete_unbonding" {
+			return handleCompleteUnbonding(buf, height, t, id, event, before, coins[0])
+		}
+		return handleDelegate(buf, height, t, id, event, before, coins[0])
 	}
 	for _, coin := range coins {
 		ev := event
@@ -91,8 +199,6 @@ func processEvent(buf *buffers.Buffer, height int64, t time.Time, id eventIdent,
 			err = handleCoinbase(buf, height, t, id, ev)
 		case "burn":
 			err = handleBurn(buf, height, t, id, ev)
-		case "delegate":
-			err = handleDelegate(buf, height, t, id, ev)
 		case "redelegate":
 			err = handleRedelegate(buf, height, t, id, ev, group)
 		case "complete_redelegation":
@@ -101,10 +207,6 @@ func processEvent(buf *buffers.Buffer, height int64, t time.Time, id eventIdent,
 			err = handleUnbond(buf, height, t, id, ev)
 		case "cancel_unbond":
 			err = handleCancelUnbond(buf, height, t, id, ev)
-		case "complete_unbonding":
-			err = handleCompleteUnbonding(buf, height, t, id, ev)
-		case "create_validator":
-			err = handleCreateValidator(buf, height, t, id, ev, group)
 		}
 		if err != nil {
 			return err
@@ -118,10 +220,14 @@ func processEvent(buf *buffers.Buffer, height int64, t time.Time, id eventIdent,
 // indexes). EventIndex is the in-block event offset; legs are encoded
 // via buffers.EncodeLedgerEventIndex.
 type eventIdent struct {
-	ChainID          string
-	TxIndex          int
-	EventIndex       int
-	CorrelationIndex int // position within the same execution phase/message; never persisted
+	packet            ibc.Transfer
+	migrationTransfer bool
+	depotTrade        bool
+	refinement        bool
+	ChainID           string
+	TxIndex           int
+	EventIndex        int
+	CorrelationIndex  int // position within the same execution phase/message; never persisted
 }
 
 // --- buffer helpers ----------------------------------------------------
@@ -150,15 +256,7 @@ func pushLedgerNoCp(buf *buffers.Buffer, id eventIdent, leg int, address, amount
 	pushLedger(buf, id, leg, address, "", amount, h, t, action, direction, denom)
 }
 
-// pushDefusion appends a structs.defusion row. completion is the raw
-// chain "completion_time" attribute (RFC3339 with sub-second precision);
-// we parse it once here so the buffered insert binds a real
-// timestamptz value.
-func pushDefusion(buf *buffers.Buffer, id eventIdent, height int64, sourceValidator, validatorAddr, delegatorAddr, defusionType, amount, denom, completion string, created time.Time) error {
-	completed, err := parseChainTime(completion)
-	if err != nil {
-		return fmt.Errorf("defusion completed_at %q: %w", completion, err)
-	}
+func pushDefusion(buf *buffers.Buffer, id eventIdent, height int64, sourceValidator, validatorAddr, delegatorAddr, defusionType, amount, denom string, completed, created time.Time) {
 	buf.Defusion = append(buf.Defusion, buffers.DefusionRow{
 		ChainID:                id.ChainID,
 		BlockHeight:            height,
@@ -173,7 +271,6 @@ func pushDefusion(buf *buffers.Buffer, id eventIdent, height int64, sourceValida
 		CompletedAt:            completed,
 		CreatedAt:              created,
 	})
-	return nil
 }
 
 // parseChainTime accepts either RFC3339Nano (the canonical Cosmos format
@@ -211,6 +308,10 @@ func findAttr(ev rpc.Event, k string) string {
 func lookupAttr(ev rpc.Event, k string) (string, bool) {
 	for _, a := range ev.Attributes {
 		if a.Key == k {
+			switch k {
+			case "sender", "recipient", "spender", "receiver", "minter", "burner", "delegator", "validator", "source_validator", "destination_validator":
+				return protocol.LocalAddress(a.Value), true
+			}
 			return a.Value, true
 		}
 	}
@@ -240,9 +341,15 @@ func handleTransfer(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev
 	}
 	recipient := findAttr(ev, "recipient")
 	sender := findAttr(ev, "sender")
-	skipSent, skipReceived, err := transferOverlap(ev, group)
-	if err != nil {
-		return err
+	// Migration collection is already paired with its burn. Neither leg
+	// can be replaced by a gameplay receipt elsewhere in the pre-block.
+	var skipSent, skipReceived bool
+	if !id.migrationTransfer {
+		var err error
+		skipSent, skipReceived, err = transferOverlap(ev, group, id, h)
+		if err != nil {
+			return err
+		}
 	}
 	if skipSent {
 		pushLedger(buf, id, 0, recipient, sender, amt, h, t, "received", "credit", denom)
@@ -252,8 +359,25 @@ func handleTransfer(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev
 		pushLedger(buf, id, 0, sender, recipient, amt, h, t, "sent", "debit", denom)
 		return nil
 	}
-	pushLedger(buf, id, 0, sender, recipient, amt, h, t, "sent", "debit", denom)
-	pushLedger(buf, id, 1, recipient, sender, amt, h, t, "received", "credit", denom)
+	debit, credit := "sent", "received"
+	if id.depotTrade {
+		debit, credit = "purchase", "sale"
+	}
+	// An acknowledgement alone does not move funds. Preserve the module
+	// or escrow counter-entry, supply events and normal ledger identities.
+	if movement := id.packet; movement.Denom == denom && movement.Amount == amt {
+		if id.depotTrade {
+			return fmt.Errorf("conflicting depot and IBC transfer")
+		}
+		switch movement.Action {
+		case "ibc_sent":
+			debit = movement.Action
+		case "ibc_received", "ibc_refunded":
+			credit = movement.Action
+		}
+	}
+	pushLedger(buf, id, 0, sender, recipient, amt, h, t, debit, "debit", denom)
+	pushLedger(buf, id, 1, recipient, sender, amt, h, t, credit, "credit", denom)
 	return nil
 }
 
@@ -279,39 +403,29 @@ func handleBurn(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev rpc
 	return nil
 }
 
-// handleDelegate ports the WHEN 'delegate' branch (cache-system.sql:1488-1510).
-// 3 ledger rows:
-//
-//  1. delegator (sender) debit '<denom>' (infused)
-//  2. delegator credit '<denom>.infused'
-//  3. validator (recipient) credit '<denom>.infused'
-func handleDelegate(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev rpc.Event) error {
-	amt, denom, ok := findAmount(ev)
-	if !ok {
-		return nil
+// Preserve the original leg numbers (including the reversed self-delegation
+// credits) so a replay can add the native pool movement at leg 3 on its own.
+func handleDelegate(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev rpc.Event, before []rpc.Event, amount coin) error {
+	delegator, pool, err := stakingDeposit(before, ev, amount)
+	if err != nil {
+		return err
 	}
 	validator := findAttr(ev, "validator")
-	delegator := findAttr(ev, "delegator")
+	amt, denom := amount.amount, amount.denom
 	pushLedger(buf, id, 0, delegator, validator, amt, h, t, "infused", "debit", denom)
-	pushLedger(buf, id, 1, delegator, validator, amt, h, t, "infused", "credit", denom+".infused")
-	pushLedger(buf, id, 2, validator, delegator, amt, h, t, "infused", "credit", denom+".infused")
+	if ev.Type == "create_validator" {
+		pushLedger(buf, id, 1, validator, delegator, amt, h, t, "infused", "credit", denom+".infused")
+		pushLedger(buf, id, 2, delegator, validator, amt, h, t, "infused", "credit", denom+".infused")
+	} else {
+		pushLedger(buf, id, 1, delegator, validator, amt, h, t, "infused", "credit", denom+".infused")
+		pushLedger(buf, id, 2, validator, delegator, amt, h, t, "infused", "credit", denom+".infused")
+	}
+	pushLedger(buf, id, 3, pool, delegator, amt, h, t, "infused", "credit", denom)
 	return nil
 }
 
-// handleRedelegate ports the WHEN 'redelegate' branch (cache-system.sql:1513-1556).
-// 4 ledger rows + 1 defusion row.
-//
-//	sender    = source_validator       (losing delegation)
-//	recipient = destination_validator  (gaining delegation)
-//	delegator = sibling withdraw_rewards.delegator (within same tx)
-//
-// All four rows are 'diversion_started':
-//  1. (src_val, delegator, debit, <denom>.infused)
-//  2. (delegator, src_val, debit, <denom>.infused)
-//  3. (dst_val, delegator, credit, <denom>.defusing)
-//  4. (delegator, dst_val, credit, <denom>.defusing)
-//
-// defusion row: (dst_val, delegator, 'r', amount, denom, completion_time, NOW()).
+// Redelegation debits both source claims. Only delayed moves create
+// temporary .defusing credits and a receipt pending a later completion.
 func handleRedelegate(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev rpc.Event, group []rpc.Event) error {
 	amt, denom, ok := findAmount(ev)
 	if !ok {
@@ -324,16 +438,23 @@ func handleRedelegate(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, 
 		return err
 	}
 	completion := findAttr(ev, "completion_time")
+	when, err := parseChainTime(completion)
+	if err != nil {
+		return fmt.Errorf("redelegation completion_time: %w", err)
+	}
 
 	pushLedger(buf, id, 0, src, delegator, amt, h, t, "diversion_started", "debit", denom+".infused")
 	pushLedger(buf, id, 1, delegator, src, amt, h, t, "diversion_started", "debit", denom+".infused")
+	// BeginRedelegation returns the zero time when the source is already
+	// unbonded. No entry is queued and no complete_redelegation will follow.
+	if when.IsZero() {
+		pushLedger(buf, id, 2, dst, delegator, amt, h, t, "diversion_completed", "credit", denom+".infused")
+		pushLedger(buf, id, 3, delegator, dst, amt, h, t, "diversion_completed", "credit", denom+".infused")
+		return nil
+	}
 	pushLedger(buf, id, 2, dst, delegator, amt, h, t, "diversion_started", "credit", denom+".defusing")
 	pushLedger(buf, id, 3, delegator, dst, amt, h, t, "diversion_started", "credit", denom+".defusing")
-	if completion != "" {
-		if err := pushDefusion(buf, id, h, src, dst, delegator, "r", amt, denom, completion, t); err != nil {
-			return err
-		}
-	}
+	pushDefusion(buf, id, h, src, dst, delegator, "r", amt, denom, when, t)
 	return nil
 }
 
@@ -377,11 +498,11 @@ func handleUnbond(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev r
 	pushLedger(buf, id, 1, deleg, val, amt, h, t, "defusion_started", "debit", denom+".infused")
 	pushLedger(buf, id, 2, val, deleg, amt, h, t, "defusion_started", "credit", denom+".defusing")
 	pushLedger(buf, id, 3, deleg, val, amt, h, t, "defusion_started", "credit", denom+".defusing")
-	if completion != "" {
-		if err := pushDefusion(buf, id, h, "", val, deleg, "u", amt, denom, completion, t); err != nil {
-			return err
-		}
+	when, err := parseChainTime(completion)
+	if err != nil {
+		return fmt.Errorf("defusion completed_at %q: %w", completion, err)
 	}
+	pushDefusion(buf, id, h, "", val, deleg, "u", amt, denom, when, t)
 	return nil
 }
 
@@ -402,47 +523,16 @@ func handleCancelUnbond(buf *buffers.Buffer, h int64, t time.Time, id eventIdent
 	return nil
 }
 
-// handleCompleteUnbonding ports the WHEN 'complete_unbonding' branch
-// (cache-system.sql:1646-1669). 3 ledger rows:
-//
-//  1. (val, deleg, debit, <denom>.defusing)
-//  2. (deleg, val, debit, <denom>.defusing)
-//  3. (deleg, val, credit, <denom>)   ← back to base denom (delegator's wallet)
-func handleCompleteUnbonding(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev rpc.Event) error {
-	amt, denom, ok := findAmount(ev)
-	if !ok {
-		return nil
-	}
+func handleCompleteUnbonding(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev rpc.Event, before []rpc.Event, amount coin) error {
 	val := findAttr(ev, "validator")
 	deleg := findAttr(ev, "delegator")
+	if err := verifyUnbonding(before, deleg, amount); err != nil {
+		return err
+	}
+	amt, denom := amount.amount, amount.denom
 	pushLedger(buf, id, 0, val, deleg, amt, h, t, "defusion_completed", "debit", denom+".defusing")
 	pushLedger(buf, id, 1, deleg, val, amt, h, t, "defusion_completed", "debit", denom+".defusing")
 	pushLedger(buf, id, 2, deleg, val, amt, h, t, "defusion_completed", "credit", denom)
-	return nil
-}
-
-// handleCreateValidator ports the WHEN 'create_validator' branch
-// (cache-system.sql:1671-1699). 3 ledger rows for the initial self-delegation:
-//
-//		sender    = sibling coin_spent.spender (within same tx)
-//		recipient = create_validator.validator
-//
-//	 1. (sender, val, debit, <denom>)
-//	 2. (val, sender, credit, <denom>.infused)
-//	 3. (sender, val, credit, <denom>.infused)
-func handleCreateValidator(buf *buffers.Buffer, h int64, t time.Time, id eventIdent, ev rpc.Event, group []rpc.Event) error {
-	amt, denom, ok := findAmount(ev)
-	if !ok {
-		return nil
-	}
-	val := findAttr(ev, "validator")
-	spender, err := validatorSpender(group, amt, denom)
-	if err != nil {
-		return err
-	}
-
-	pushLedger(buf, id, 0, spender, val, amt, h, t, "infused", "debit", denom)
-	pushLedger(buf, id, 1, val, spender, amt, h, t, "infused", "credit", denom+".infused")
-	pushLedger(buf, id, 2, spender, val, amt, h, t, "infused", "credit", denom+".infused")
+	pushLedger(buf, id, 3, notBondedPool, deleg, amt, h, t, "defusion_completed", "debit", denom)
 	return nil
 }

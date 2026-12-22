@@ -50,7 +50,7 @@ sync-state verify -json
 | `current_block_status` | `structs.current_block.status='current'` and `lag_blocks <= lag-warn`. | The webapp's heartbeat row; `-lag-warn` defaults to 5 blocks. |
 | `genesis_loaded` | `sync_state.genesis_log` has a row for this chain. | FAIL when the cursor advanced past height 0 but no row is present (causes the false-alarm "negative balance" rows — staking debits with no matching genesis credits). Fix: `sync-state init-genesis`. See [`runbook-init-genesis.md`](runbook-init-genesis.md). |
 | `ordered_timeseries_monotonic` | `block_height` never decreases within ordered streams in `ledger`, `planet_activity`, `defusion`, and `stat_*`. | FAIL on any inversion — signals ingest reordered append-only rows. Useful after bulk catch-up. |
-| `ledger_balance_sanity` | No address/denom pairs with negative net balance in `structs.ledger`. | FAIL when any negative balance exists post-genesis. |
+| `ledger_balance_sanity` | Sum signed `amount_p` by address and denomination, excluding synthetic hull movements. Check `sync_state.staking_ledger_gaps`. | FAIL on a negative balance or a missing staking pool entry. |
 
 ### Knobs
 
@@ -90,8 +90,7 @@ and on success the row is marked `resolved_at=NOW()` with
 
 - Fresh after deploying a handler bug fix (resolve the rows it would
   now handle correctly).
-- To clear the genesis `EventGrid` warns (see "Recipe: clear the
-  genesis grid warns" below).
+- For the two historical capacity warnings, use the [grid history check](#historical-grid-warnings) below.
 
 ### Quick recipes
 
@@ -163,35 +162,27 @@ Summary: 1 resolved, 1 skipped, 1 failed
 
 ---
 
-## Recipe: clear the genesis grid warns
+## Historical grid warnings
 
-The block-1 `EventGrid` with `attributeId="2-"` was previously rejected
-by the Go handler (severity='error') and now lands as severity='warn'
-post-fix. To clear stale rows from the old strict path:
+An allocation with no destination left a capacity key named `2-` on
+`structstestnet-111`. Block 1 reported 840,000 and block 867,678 reported
+its removal. Neither event identifies a player or grid object.
 
-```shell
-# Inspect what's there first.
-sync-state verify -errors-only
-
-# Replay (resolve) every unresolved EventGrid row.
-sync-state reprocess-errors \
-  -composite-key=structs.structs.EventGrid.gridRecord \
-  -severity=
-```
-
-If you'd rather just delete them (they're historical noise, not
-actionable):
+`v024-grid-history` marks only the corroborated warnings as resolved.
+It preserves the log, block counts and raw events. The writer also
+recognizes those two receipts during full historical ingestion.
 
 ```sql
-DELETE FROM sync_state.handler_error_log
- WHERE composite_key = 'structs.structs.EventGrid.gridRecord'
-   AND resolved_at IS NULL;
+SELECT height,event_index,severity,payload,resolved_at,resolved_by
+FROM sync_state.handler_error_log
+WHERE chain_id='structstestnet-111'
+  AND composite_key='structs.structs.EventGrid.gridRecord'
+ORDER BY height,event_index;
 ```
 
-The deletion path is appropriate for legacy strict-fail rows that the
-current handler would still warn-skip on; the reprocess path is
-appropriate when you want a clean audit trail (`resolved_by` shows
-where the resolution came from).
+An unresolved warning needs inspection. Check the block hash, original
+event and mirror coverage. Do not delete or reprocess an entire event
+category to clear the report.
 
 ---
 

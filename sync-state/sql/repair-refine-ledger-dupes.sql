@@ -28,8 +28,9 @@ WHERE rc.action = 'received'
 SELECT address, denom, net
 FROM (
   SELECT address, denom,
-         SUM(CASE direction WHEN 'credit' THEN amount ELSE -amount END) AS net
+         SUM(CASE direction WHEN 'credit' THEN amount_p ELSE -amount_p END) AS net
   FROM structs.ledger
+  WHERE NOT structs.is_depot_struct(denom,action)
   GROUP BY address, denom
 ) b
 WHERE net < 0

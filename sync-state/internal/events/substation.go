@@ -36,7 +36,8 @@ ON CONFLICT (id) DO UPDATE
     OR structs.substation.name  IS DISTINCT FROM EXCLUDED.name
     OR structs.substation.pfp   IS DISTINCT FROM EXCLUDED.pfp
     OR structs.substation.deletion_pending IS DISTINCT FROM EXCLUDED.deletion_pending
-    OR structs.substation.deletion_migration_substation_id IS DISTINCT FROM EXCLUDED.deletion_migration_substation_id`
+    OR structs.substation.deletion_migration_substation_id IS DISTINCT FROM EXCLUDED.deletion_migration_substation_id
+ RETURNING OLD.id IS NULL, OLD.owner IS DISTINCT FROM NEW.owner`
 
 func (substationHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw json.RawMessage) error {
 	p, err := payload.DecodeVersioned[payload.Substation](raw, bctx.V022Active(), "deletion_pending", "deletion_migration_substation_id")
@@ -46,7 +47,8 @@ func (substationHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContex
 	if p.ID == "" {
 		return fmt.Errorf("substation: empty id")
 	}
-	if _, err := tx.Exec(ctx, substationUpsertSQL,
+	var created, ownerChanged bool
+	err = tx.QueryRow(ctx, substationUpsertSQL,
 		p.ID,
 		payload.NullableText(p.Owner),
 		payload.NullableText(p.Creator),
@@ -54,12 +56,17 @@ func (substationHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContex
 		payload.NullableText(p.PFP),
 		p.DeletionPending,
 		p.DeletionMigrationSubstationID,
-	); err != nil {
+	).Scan(&created, &ownerChanged)
+	if err != nil && err != pgx.ErrNoRows {
 		return fmt.Errorf("substation upsert id=%s: %w", p.ID, err)
 	}
 	if err := upsertPlayerObject(ctx, tx, p.ID, p.Owner); err != nil {
 		return err
 	}
-	bctx.Dirty.Substation(p.ID)
+	if created {
+		bctx.Dirty.GridObject(p.ID)
+	} else if ownerChanged {
+		bctx.Dirty.Substation(p.ID)
+	}
 	return nil
 }

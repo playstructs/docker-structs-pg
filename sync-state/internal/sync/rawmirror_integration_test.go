@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"sync-state/internal/db"
 	"sync-state/internal/rpc"
 )
 
@@ -97,5 +98,26 @@ func TestRawEventBatchReplay(t *testing.T) {
 	}
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM sync_state.raw_tx_results WHERE chain_id=$1 AND height=4`, chain).Scan(&txCount); err != nil || txCount != 2 {
 		t.Fatalf("large height transactions=%d err=%v", txCount, err)
+	}
+
+	// One transaction can contain several MsgExec wrappers plus untrusted
+	// callback bytes that cannot be sent as PostgreSQL text or JSONB.
+	const rawResult = "ack\x00result"
+	binary := BlockBundle{ChainID: chain, Height: 5, RawTxs: []string{"AQ=="}, TxResults: []rpc.TxResult{{
+		Log: rawResult, Events: []rpc.Event{{Type: "fungible_token_packet", Attributes: []rpc.Attribute{
+			{Key: "success", Value: rawResult}, {Key: "authz_msg_index", Value: "1"}, {Key: "authz_msg_index", Value: "7"},
+		}}},
+	}}}
+	if err := s.writeRawMirror(ctx, tx, &binary, nil); err != nil {
+		t.Fatal(err)
+	}
+	var log, ack, attr, outer string
+	err = tx.QueryRow(ctx, `SELECT t.log,t.raw_json#>>'{events,0,attributes,0,value}',a.value,
+		t.raw_json#>>'{events,0,attributes,2,value}'
+		FROM sync_state.raw_tx_results t JOIN sync_state.raw_attributes a USING(chain_id,height,tx_index)
+		WHERE t.chain_id=$1 AND t.height=5 AND a.key='success'`, chain).Scan(&log, &ack, &attr, &outer)
+	if err != nil || db.RestoreMirrorText(log) != rawResult || db.RestoreMirrorText(ack) != rawResult ||
+		db.RestoreMirrorText(attr) != rawResult || outer != "7" || binary.TxResults[0].Events[0].Attributes[0].Value != rawResult {
+		t.Fatalf("lost callback bytes or nested metadata: log=%q ack=%q attr=%q outer=%q err=%v", log, ack, attr, outer, err)
 	}
 }

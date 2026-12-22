@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"sync-state/internal/lcd"
 )
 
 func TestIsTransientInfraErr(t *testing.T) {
@@ -19,6 +21,7 @@ func TestIsTransientInfraErr(t *testing.T) {
 		want bool
 	}{
 		{"nil", nil, false},
+		{"activation LCD behind", fmt.Errorf("legacy snapshot: %w", lcd.ErrUnavailable), true},
 		{"ctx canceled", context.Canceled, false},
 		{"ctx deadline", context.DeadlineExceeded, false},
 

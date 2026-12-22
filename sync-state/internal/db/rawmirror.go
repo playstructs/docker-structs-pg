@@ -96,7 +96,7 @@ func WriteRawTxResultsAtHeights(ctx context.Context, tx pgx.Tx, chainID string, 
 	}
 	src := make([][]any, len(rows))
 	for i, r := range rows {
-		src[i] = []any{r.ChainID, r.Height, r.TxIndex, r.TxHash, r.Code, r.GasUsed, r.Log, r.RawJSON}
+		src[i] = []any{r.ChainID, r.Height, r.TxIndex, r.TxHash, r.Code, r.GasUsed, MirrorText(r.Log), mirrorJSON(r.RawJSON, false)}
 	}
 	_, err := tx.CopyFrom(ctx,
 		pgx.Identifier{"sync_state", "raw_tx_results"},
@@ -122,7 +122,7 @@ func WriteRawEvents(ctx context.Context, tx pgx.Tx, rows []RawMirrorEvent) error
 	}
 	src := make([][]any, len(rows))
 	for i, r := range rows {
-		src[i] = []any{r.ChainID, r.Height, r.TxIndex, r.EventIndex, r.EventType}
+		src[i] = []any{r.ChainID, r.Height, r.TxIndex, r.EventIndex, MirrorText(r.EventType)}
 	}
 	_, err := tx.CopyFrom(ctx,
 		pgx.Identifier{"sync_state", "raw_events"},
@@ -147,7 +147,7 @@ func WriteRawAttributes(ctx context.Context, tx pgx.Tx, rows []RawMirrorAttribut
 	}
 	src := pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) {
 		r := rows[i]
-		return []any{r.ChainID, r.Height, r.TxIndex, r.EventIndex, r.Key, r.Value, r.CompositeKey}, nil
+		return []any{r.ChainID, r.Height, r.TxIndex, r.EventIndex, MirrorText(r.Key), MirrorText(r.Value), MirrorText(r.CompositeKey)}, nil
 	})
 	_, err := tx.CopyFrom(ctx,
 		pgx.Identifier{"sync_state", "raw_attributes"},

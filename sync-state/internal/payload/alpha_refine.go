@@ -13,6 +13,7 @@ package payload
 // precise micro-amount; the generated `amount` column floor-divides for
 // display.
 type AlphaRefine struct {
+	PlayerID       string `json:"playerId"`
 	PrimaryAddress string `json:"primaryAddress"`
 	Amount         Uint64 `json:"amount"`
 	VaultAddress   string `json:"vaultAddress"`

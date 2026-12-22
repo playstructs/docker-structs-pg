@@ -13,6 +13,7 @@ import (
 
 	"sync-state/internal/db"
 	"sync-state/internal/events"
+	"sync-state/internal/protocol"
 	"sync-state/internal/readmodel"
 	"sync-state/internal/rpc"
 )
@@ -27,6 +28,10 @@ type Syncer struct {
 	logger *log.Logger
 
 	chainID string
+
+	// Once any node has served H, an older fallback endpoint must not
+	// authorize a legacy send while we are still catching up to H.
+	activationObserved bool
 
 	// tipWake, when non-nil, is the WebSocket `tm.event='NewBlock'`
 	// push channel. The tip-idle loop selects on it so we react to a
@@ -74,13 +79,13 @@ func (s *Syncer) WithStaleProjections() *Syncer {
 // rebuildProjections rebuilds every api_* projection at the committed
 // cursor height in one transaction.
 func (s *Syncer) rebuildProjections(ctx context.Context) error {
-	c, err := db.ReadCursor(ctx, s.pool.Pool, s.chainID)
+	c, err := db.ReadCursor(ctx, s.pool.Writer(), s.chainID)
 	if err != nil {
 		return fmt.Errorf("read cursor: %w", err)
 	}
 	s.logger.Printf("catch-up done at h=%d: rebuilding api_* projections", c.LastHeight)
 	t := c.LastBlockTime
-	report, err := readmodel.Backfill(ctx, s.pool.Pool, c.LastHeight, &t)
+	report, err := readmodel.Backfill(ctx, s.pool.Writer(), c.LastHeight, &t)
 	if err != nil {
 		return err
 	}
@@ -152,6 +157,7 @@ func (s *Syncer) Run(ctx context.Context, start int64) error {
 	// never give up — operators expect ingest to self-heal across
 	// Postgres restarts without process restart.
 	var transient transientBackoff
+	var recovering bool
 	// recoverFromTransient is the common tail used by both the fetch and
 	// apply error paths. Returns false if ctx was cancelled mid-sleep
 	// (caller should return ctx.Err()), true to continue the loop.
@@ -168,14 +174,7 @@ func (s *Syncer) Run(ctx context.Context, start int64) error {
 		if !sleepCtx(ctx, d) {
 			return false
 		}
-		// Re-read the cursor: some blocks in the failed window may have
-		// committed before the failure (streaming mode commits per
-		// block). Resume from cursor + 1; if the cursor is stale or
-		// unreadable, keep `next` as-is and let the top of the loop
-		// detect the situation via /status.
-		if c, cerr := db.ReadCursor(ctx, s.pool.Pool, s.chainID); cerr == nil && c.LastHeight > 0 && c.LastHeight+1 > next {
-			next = c.LastHeight + 1
-		}
+		recovering = true
 		return true
 	}
 	// ensureProjections returns (retry, err): retry=true means a transient
@@ -202,6 +201,22 @@ func (s *Syncer) Run(ctx context.Context, start int64) error {
 			return err
 		}
 
+		if recovering {
+			resumed, err := s.resumeWriter(ctx, start)
+			if err != nil {
+				// The former backend may still be finishing a query. Wait
+				// without writing until PostgreSQL releases its session lock.
+				if !isTransientInfraErr(err) && !errors.Is(err, db.ErrWriterLocked) {
+					return fmt.Errorf("restore writer: %w", err)
+				}
+				if !recoverFromTransient("restore writer", err) {
+					return ctx.Err()
+				}
+				continue
+			}
+			next = resumed
+			recovering = false
+		}
 		status, err := s.client.Status(ctx)
 		if err != nil {
 			s.logger.Printf("status failed: %v (sleeping %s)", err, s.cfg.PollInterval)
@@ -216,7 +231,24 @@ func (s *Syncer) Run(ctx context.Context, start int64) error {
 			return fmt.Errorf("chain id changed mid-run: was %s, now %s", s.chainID, status.NodeInfo.Network)
 		}
 
-		end := tip
+		// Close the old transaction era before any H work, including a
+		// potentially long H-1 projection rebuild or pinned snapshot fetch.
+		end := tip // Only request blocks actually available on this endpoint.
+		if !s.activationObserved && next <= protocol.V024TestnetHeight && protocol.V024Active(s.chainID, tip) {
+			if err := s.updateCursorTip(ctx, next-1, tip); err != nil {
+				if !isTransientInfraErr(err) {
+					return fmt.Errorf("publish activation tip: %w", err)
+				}
+				if !recoverFromTransient("publish activation tip", err) {
+					return ctx.Err()
+				}
+				continue
+			}
+			s.activationObserved = true
+		}
+		if s.activationObserved && next <= protocol.V024TestnetHeight {
+			tip = max(tip, protocol.V024TestnetHeight)
+		}
 		if s.cfg.StopHeight > 0 && s.cfg.StopHeight < end {
 			end = s.cfg.StopHeight
 		}
@@ -236,10 +268,18 @@ func (s *Syncer) Run(ctx context.Context, start int64) error {
 			} else if retry {
 				continue
 			}
+			if err := s.updateCursorTip(ctx, next-1, tip); err != nil {
+				if !isTransientInfraErr(err) {
+					return fmt.Errorf("publish tip: %w", err)
+				}
+				if !recoverFromTransient("publish tip", err) {
+					return ctx.Err()
+				}
+				continue
+			}
 			if s.cfg.OneShot || (s.cfg.StopHeight > 0 && next > s.cfg.StopHeight) {
 				return nil
 			}
-			s.updateCursorTip(ctx, next-1, tip)
 			if time.Since(lastTipLog) >= 30*time.Second {
 				switch {
 				case status.SyncInfo.CatchingUp:
@@ -260,6 +300,11 @@ func (s *Syncer) Run(ctx context.Context, start int64) error {
 
 		lag := end - next + 1
 		useBulk := s.cfg.BulkEnabled && lag >= int64(s.cfg.BulkLagThreshold)
+		// Materialize H-1 before applying the migration. Even when catching
+		// up from far behind, H must commit its own complete projections.
+		if protocol.V024Active(s.chainID, next) && next == protocol.V024TestnetHeight {
+			useBulk = false
+		}
 		if !useBulk {
 			if retry, err := ensureProjections(); err != nil {
 				return err
@@ -272,6 +317,7 @@ func (s *Syncer) Run(ctx context.Context, start int64) error {
 		if windowEnd > end {
 			windowEnd = end
 		}
+		windowEnd = activationWindowEnd(s.chainID, next, windowEnd)
 
 		// Fetch this window: either consume the prefetch from the previous
 		// iteration, or fetch synchronously if we don't have one yet (first
@@ -307,12 +353,15 @@ func (s *Syncer) Run(ctx context.Context, start int64) error {
 		// Start prefetching the NEXT window now (before we apply the
 		// current one). Only in bulk mode — streaming already overlaps
 		// fetch + apply per block. Skip when we're on the last window.
-		if useBulk && windowEnd < end {
+		// A shorter tail switches to streaming. A speculative bulk fetch of
+		// that tail would be discarded and fetched again on the next pass.
+		if useBulk && end-windowEnd >= max(1, int64(s.cfg.BulkLagThreshold)) && !(s.chainID == protocol.TestnetChainID && windowEnd+1 == protocol.V024TestnetHeight) {
 			nextStart := windowEnd + 1
 			nextEnd := nextStart + int64(s.effectiveWindowSize(true)) - 1
 			if nextEnd > end {
 				nextEnd = end
 			}
+			nextEnd = activationWindowEnd(s.chainID, nextStart, nextEnd)
 			pCtx, pCancel := context.WithCancel(ctx)
 			ch := make(chan fetchedWindow, 1)
 			go func() {
@@ -322,6 +371,7 @@ func (s *Syncer) Run(ctx context.Context, start int64) error {
 			prefetchCancel = pCancel
 		}
 
+		fw.tip = tip // A prefetched bulk window can have an older observed tip.
 		if err := s.applyFetched(ctx, fw); err != nil {
 			label := fmt.Sprintf("apply [%d..%d]", fw.start, fw.end)
 			if isTransientInfraErr(err) {
@@ -353,9 +403,6 @@ func (s *Syncer) effectiveWindowSize(useBulk bool) int {
 	}
 	if s.cfg.BulkWindow <= 0 {
 		return s.cfg.BatchSize
-	}
-	if s.cfg.BulkWindow < s.cfg.BatchSize {
-		return s.cfg.BulkWindow
 	}
 	return s.cfg.BulkWindow
 }
@@ -563,32 +610,56 @@ func (s *Syncer) fetchBundle(ctx context.Context, height int64) (*BlockBundle, e
 	}, nil
 }
 
-// updateCursorTip updates the cursor status/lag/tip without committing a new
-// block (e.g. when we're at the tip and just polling). Best-effort; logs and
-// returns on error.
-func (s *Syncer) updateCursorTip(ctx context.Context, height, tip int64) {
+// resumeWriter treats a lost COMMIT reply as an unknown outcome. A durable
+// window may have advanced without refreshing the projections. Conversely,
+// asynchronous windows can disappear after crash recovery. Never guess next
+// from process memory or publish incremental deltas over stale aggregates.
+func (s *Syncer) resumeWriter(ctx context.Context, start int64) (int64, error) {
+	if err := s.pool.RestoreWriter(ctx, s.chainID); err != nil {
+		return 0, err
+	}
+	q := s.pool.Writer()
+	c, err := db.ReadCursor(ctx, q, s.chainID)
+	if err != nil {
+		return 0, err
+	}
+	next := start
+	if c.LastHeight > 0 {
+		next = c.LastHeight + 1
+	}
+	if err := db.RequireEconomyCoverage(ctx, q, c); err != nil {
+		return 0, err
+	}
+	if err := db.RequireV024Coverage(ctx, q, c, next); err != nil {
+		return 0, err
+	}
+	stale, err := readmodel.NeedsBackfill(ctx, q, c.LastHeight)
+	if err != nil {
+		return 0, err
+	}
+	s.projectionsStale = stale && c.LastHeight > 0
+	s.activationObserved = s.activationObserved || protocol.V024Active(s.chainID, c.TipHeight)
+	return next, nil
+}
+
+func (s *Syncer) updateCursorTip(ctx context.Context, height, tip int64) error {
 	status := db.ComputeStatus(height, tip)
-	lag := tip - height
-	if lag < 0 {
-		lag = 0
+	if tip < height {
+		status = db.StatusStalled
 	}
-	if err := db.SetStatusOnly(ctx, s.pool.Pool, s.chainID, status, lag, tip); err != nil {
-		// If the cursor row doesn't exist yet (no blocks committed),
-		// this is a no-op UPDATE which doesn't error.
-		s.logger.Printf("WARN: set cursor status: %v", err)
-	}
+	return db.SetStatusOnly(ctx, s.pool.Writer(), s.chainID, status, max(0, tip-height), tip)
 }
 
 func (s *Syncer) markStalled(ctx context.Context) {
 	// Read current last_height to keep the row consistent.
-	c, err := db.ReadCursor(ctx, s.pool.Pool, s.chainID)
+	c, err := db.ReadCursor(ctx, s.pool.Writer(), s.chainID)
 	if err != nil {
 		return
 	}
 	if c.LastHeight == 0 {
 		return
 	}
-	_ = db.SetStatusOnly(ctx, s.pool.Pool, s.chainID, db.StatusStalled, c.LagBlocks, c.TipHeight)
+	_ = db.SetStatusOnly(ctx, s.pool.Writer(), s.chainID, db.StatusStalled, c.LagBlocks, c.TipHeight)
 }
 
 func (s *Syncer) logUnknownSummary() {

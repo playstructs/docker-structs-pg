@@ -41,6 +41,11 @@ func (oreMineHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, 
 	if p.PrimaryAddress == "" {
 		return fmt.Errorf("ore_mine: empty primaryAddress")
 	}
+	if bctx.V024Active() {
+		if err := bctx.observePayout(p.PlayerID, 1, p.Amount.String()); err != nil {
+			return err
+		}
+	}
 	appendLedger(bctx, buffers.LedgerRow{
 		Address:   p.PrimaryAddress,
 		AmountP:   p.Amount.String(),

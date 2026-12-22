@@ -31,7 +31,7 @@ func (b windowBlock) apply(t *testing.T, ctx context.Context, tx pgx.Tx) (*Dirty
 			delta = "-" + r.amount
 		}
 		deltas = append(deltas, buffers.LedgerDelta{Address: r.address, Denom: r.denom, Delta: delta})
-		d.Address(r.address)
+		d.Ledger([]buffers.LedgerRow{{Address: r.address, Action: r.action, Denom: r.denom}})
 	}
 	return d, deltas
 }
@@ -104,7 +104,7 @@ ON CONFLICT (address) DO UPDATE SET player_id = EXCLUDED.player_id`, a1, a2, p1,
 			}
 		}
 		perBlock := projectionSnapshot(t, ctx, tx, guild, players, addresses)
-		for _, want := range []string{`"owner_id": "` + p1 + `"`, `"owner_id": "` + a2 + `"`, `"player_id": "` + p2 + `"`, `"guild_id": "` + guild + `"`} {
+		for _, want := range []string{`"owner_id": "` + p1 + `"`, `"owner_id": "` + a2 + `"`, `"player_id": "` + p2 + `"`, `"guild_id": "` + guild + `"`, `"supply": 50`} {
 			if !strings.Contains(perBlock, want) {
 				t.Fatalf("per-block snapshot missing %s: %s", want, perBlock)
 			}
@@ -176,6 +176,143 @@ WHERE owner_type='player' AND owner_id=$1 AND denom=$2`, holder, denom).Scan(&ba
 		}
 		if n != 1 {
 			t.Fatalf("fan-out did not recompute holder leaderboard row (rows=%d)", n)
+		}
+	})
+}
+
+// A clock rollover changes member_load, never collateral, supply, inventory
+// or token valuations. A regular financial change in the same bulk window
+// must still cause all the usual refreshes.
+func TestV024LoadOnlyRefresh(t *testing.T) {
+	integrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+		const guild, player = "0-995116", "1-995116"
+		seedIsolatedGuild(t, ctx, tx, guild, "load-only")
+		seedIsolatedPlayer(t, ctx, tx, player, "load-only", guild, "")
+		// Deliberate sentinel values with no backing ledger rows. An unwanted
+		// inventory or bank rebuild would replace them.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO structs.grid(id,object_id,object_type,attribute_type,val)
+			VALUES ('4-1-995116','1-995116','player','structsLoad',25000);
+			INSERT INTO structs.api_guild_bank(guild_id,denom,collateral,supply)
+			VALUES ('0-995116','uguild.0-995116',300,100);
+			INSERT INTO structs.api_inventory(owner_type,owner_id,denom,balance)
+			VALUES ('player','1-995116','uguild.0-995116',17)`); err != nil {
+			t.Fatal(err)
+		}
+		d := NewDirty()
+		d.StructsLoad(player)
+		if err := Recompute(ctx, tx, d, 4796001, time.Now().UTC(), InventoryFromDeltas(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if len(d.Players)+len(d.Guilds)+len(d.InventoryOwnerIDs()) != 0 {
+			t.Fatalf("expanded financial dependencies for load only: %+v", d)
+		}
+		var ok bool
+		if err := tx.QueryRow(ctx, `SELECT member_load=25000 AND collateral=300 AND supply=100 AND
+			(SELECT balance=17 FROM structs.api_inventory WHERE owner_type='player' AND owner_id=$1 AND denom='uguild.0-995116')
+			FROM structs.api_leaderboard_guild WHERE guild_id=$2`, player, guild).Scan(&ok); err != nil || !ok {
+			t.Fatalf("load refresh changed inventory or omitted guild metrics: %v", err)
+		}
+		withBank := NewDirty()
+		withBank.Merge(d)
+		withBank.Guild(guild)
+		if err := Recompute(ctx, tx, withBank, 4796002, time.Now().UTC(), InventoryFromDeltas(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := withBank.Players[player]; !ok {
+			t.Fatal("missed concurrent guild invalidation")
+		}
+		if err := tx.QueryRow(ctx, `SELECT member_load=25000 AND collateral IS NULL AND supply IS NULL
+			FROM structs.api_leaderboard_guild WHERE guild_id=$1`, guild).Scan(&ok); err != nil || !ok {
+			t.Fatalf("mixed refresh omitted bank rebuild: %v", err)
+		}
+	})
+}
+
+// Exercise the same cross-block merge path used during catch-up. The
+// holder belongs to neither guild and both guilds share a station.
+func TestV024ProjectionScopes(t *testing.T) {
+	integrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+		const guild, other, station = "0-993901", "0-993902", "4-993901"
+		const member, holder = "1-993901", "1-993903"
+		const pool, vault = "projection-pool", "projection-vault"
+		seedIsolatedGuild(t, ctx, tx, guild, "first")
+		seedIsolatedGuild(t, ctx, tx, other, "second")
+		seedIsolatedPlayer(t, ctx, tx, member, "first", guild, station)
+		seedIsolatedPlayer(t, ctx, tx, "1-993902", "second", other, station)
+		seedIsolatedPlayer(t, ctx, tx, holder, "holder", "", "")
+		if _, err := tx.Exec(ctx, `INSERT INTO structs.substation(id,owner) VALUES ($1,$2)`, station, member); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO structs.vault(owner_id,address,account_number) VALUES ($1,$2,0)`, guild, vault); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO structs.address_tag(address,label,entry)
+VALUES ($1,'Type','Bank Collateral Pool'),($1,'GuildId',$2)`, pool, guild); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO structs.api_inventory(owner_type,owner_id,denom,balance)
+VALUES ('player',$1,$2,777)`, holder, "uguild."+guild); err != nil {
+			t.Fatal(err)
+		}
+
+		expand := func(block *Dirty) *Dirty {
+			t.Helper()
+			d := NewDirty()
+			d.Merge(block)
+			if err := Expand(ctx, tx, d); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+		block := NewDirty()
+		block.GuildMetrics(guild)
+		block.PlayerLabel(member)
+		block.Substation(station)
+		block.Address(vault)
+		block.Ledger([]buffers.LedgerRow{{Address: pool, Action: "received", Denom: "uguild." + guild}})
+		d := expand(block)
+		if _, ok := d.Players[member]; !ok || len(d.Players) != 1 || len(d.inventoryPlayers) != 0 || len(d.guildBanks) != 0 || len(d.Guilds) != 1 {
+			t.Fatalf("membership, vault or non-alpha balance triggered revaluation: %+v", d)
+		}
+		block = NewDirty()
+		block.GridObject(station)
+		d = expand(block)
+		if len(d.guildMetrics) != 2 || len(d.Substations) != 1 || len(d.Players)+len(d.guildBanks)+len(d.Guilds) != 0 {
+			t.Fatalf("shared station should only refresh both guilds and the station: %+v", d)
+		}
+
+		for _, row := range []buffers.LedgerRow{
+			{Address: pool, Action: "received", Denom: "ualpha"},
+			{Address: "projection-module", Action: "burned", Denom: "uguild." + guild},
+		} {
+			block = NewDirty()
+			block.Ledger([]buffers.LedgerRow{row})
+			d = expand(block)
+			if _, ok := d.Players[holder]; !ok || len(d.Players) != 1 || len(d.guildBanks) != 1 || len(d.guildMetrics) != 1 || len(d.InventoryOwnerIDs()) != 0 {
+				t.Fatalf("%s should revalue only token holders: %+v", row.Action, d)
+			}
+		}
+
+		// A repeated repair with identical source records leaves all rows in place.
+		d.Substation(station)
+		refresh := func() string {
+			t.Helper()
+			for _, fn := range []func(context.Context, pgx.Tx, *Dirty) error{recomputeGuildBank, recomputeGuilds, recomputeSubstations} {
+				if err := fn(ctx, tx, d); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var rows string
+			if err := tx.QueryRow(ctx, `SELECT b.ctid::text || g.ctid::text || s.ctid::text
+FROM structs.api_guild_bank b JOIN structs.api_leaderboard_guild g USING(guild_id)
+CROSS JOIN structs.api_leaderboard_substation s WHERE b.guild_id=$1 AND s.substation_id=$2`, guild, station).Scan(&rows); err != nil {
+				t.Fatal(err)
+			}
+			return rows
+		}
+		if first, second := refresh(), refresh(); first != second {
+			t.Fatalf("unchanged projection rows rewritten: %s -> %s", first, second)
 		}
 	})
 }

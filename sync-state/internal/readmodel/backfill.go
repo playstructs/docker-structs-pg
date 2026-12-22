@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type BackfillReport struct {
@@ -30,7 +29,9 @@ WHERE model = ANY($1::text[]) AND source_height = $2
 	return count != len(modelNames), nil
 }
 
-func Backfill(ctx context.Context, pool *pgxpool.Pool, height int64, sourceTime *time.Time) (BackfillReport, error) {
+func Backfill(ctx context.Context, pool interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}, height int64, sourceTime *time.Time) (BackfillReport, error) {
 	report := BackfillReport{Height: height, Rows: map[string]int64{}}
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -126,7 +127,6 @@ func loadAllDirty(ctx context.Context, tx pgx.Tx, d *Dirty) error {
 		query string
 		add   func(string)
 	}{
-		{`SELECT DISTINCT address FROM structs.ledger`, d.Address},
 		{`SELECT id FROM structs.player`, d.Player},
 		{`SELECT id FROM structs.guild`, d.Guild},
 		{`SELECT id FROM structs.reactor`, d.Reactor},

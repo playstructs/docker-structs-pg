@@ -18,44 +18,36 @@
 //     ledger row (the SQL used _block.height + NOW(), the latter of which
 //     skews TimescaleDB chunk placement on replay).
 //
-// Cross-event correlation (redelegate↔withdraw_rewards.delegator;
-// create_validator↔coin_spent.spender) is resolved within the same event
-// execution phase/message and matched operation without any DB lookups.
+// Staking operations are matched to the bank and reward receipts from
+// the same execution phase and message without any database lookups.
 package bank
 
 import "sync-state/internal/rpc"
 
-// bankEventTypes is the canonical IN list from cache.PROCESS_BLOCK_LEDGER.
-// Used by IsBankEventType during complete-stream processing.
-var bankEventTypes = map[string]struct{}{
-	"transfer":              {},
-	"coinbase":              {},
-	"burn":                  {},
-	"delegate":              {},
-	"redelegate":            {},
-	"complete_redelegation": {},
-	"unbond":                {},
-	"cancel_unbond":         {},
-	"complete_unbonding":    {},
-	"create_validator":      {},
+func isStakingEvent(kind string) bool {
+	switch kind {
+	case "delegate", "create_validator", "unbond", "cancel_unbond", "redelegate", "complete_unbonding", "complete_redelegation":
+		return true
+	}
+	return false
 }
 
-// IsBankEventType returns true if the given event type is one of the 10
-// types ProcessBlock handles. Exposed so callers can pre-filter without
-// poking at the unexported map.
+// IsBankEventType identifies events that produce ledger rows. Retain the
+// complete stream because other events supply correlation evidence.
 func IsBankEventType(t string) bool {
-	_, ok := bankEventTypes[t]
-	return ok
+	return t == "transfer" || t == "coinbase" || t == "burn" || isStakingEvent(t)
 }
 
 // Capture retains every event: filtering would renumber financial identities
 // and discard message/receipt context needed to correlate accounting legs.
 func Capture(height int64, blockEvents []rpc.Event, txResults []rpc.TxResult) EventBuffer {
 	txs := make([][]rpc.Event, len(txResults))
+	codes := make([]int, len(txResults))
 	for i, tr := range txResults {
 		txs[i] = tr.Events
+		codes[i] = tr.Code
 	}
-	return EventBuffer{Height: height, Finalize: blockEvents, Txs: txs}
+	return EventBuffer{Height: height, Finalize: blockEvents, Txs: txs, TxCodes: codes}
 }
 
 // EventBuffer holds a single block's original events and coordinates.
@@ -64,4 +56,5 @@ type EventBuffer struct {
 	Height   int64
 	Finalize []rpc.Event   // events with tx_id IS NULL in the SQL world
 	Txs      [][]rpc.Event // per-tx event lists (tx_index = slice index)
+	TxCodes  []int         // failed transactions may still have ordinary fee transfers
 }

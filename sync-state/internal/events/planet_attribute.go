@@ -129,6 +129,9 @@ func (planetAttributeHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockC
 		return fmt.Errorf("planet_attribute prev val id=%s: %w", p.AttributeID, err)
 	}
 
+	if bctx.Work != nil && attrType == planetAttrTypeBlockStartRaid {
+		bctx.Work.targets[rawObjectID] = struct{}{}
+	}
 	if err := emitPlanetAttributeActivity(ctx, tx, bctx, attrType, objTypeID, objIndex, oldVal, newVal); err != nil {
 		return fmt.Errorf("planet_attribute: emit planet_activity id=%s: %w", p.AttributeID, err)
 	}

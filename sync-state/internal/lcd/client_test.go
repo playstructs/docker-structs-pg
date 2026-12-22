@@ -3,11 +3,38 @@ package lcd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestPinnedGatewayRetry(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		retry  bool
+	}{
+		{400, "cannot query with height in the future", true},
+		{503, "unavailable", true},
+		{429, "limited", true},
+		{500, "failed to load state at height 4796000", false},
+		{400, "invalid request", false},
+		{200, "{}", false}, // missing height header
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		var out any
+		err := (Client{BaseURL: server.URL, HTTP: server.Client()}).Get(context.Background(), "/structs/planet", 4796000, &out)
+		server.Close()
+		if err == nil || errors.Is(err, ErrUnavailable) != tc.retry {
+			t.Fatalf("HTTP %d %q: %v", tc.status, tc.body, err)
+		}
+	}
+}
 
 func TestPagesKeepHeightAcrossEmptyPage(t *testing.T) {
 	hits := 0

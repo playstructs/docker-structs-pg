@@ -9,12 +9,16 @@ import (
 	"sync-state/internal/buffers"
 	"sync-state/internal/db"
 	"sync-state/internal/events"
+	"sync-state/internal/protocol"
 	"sync-state/internal/readmodel"
 	"sync-state/internal/timing"
 )
 
 // applyOpts tweaks per-block writes when running inside a bulk outer tx.
 type applyOpts struct {
+	// Non-nil only inside a bulk transaction. The window owns the projection
+	// lock and shares its set of already scheduled incremental work targets.
+	workQueue *events.WorkQueue
 	// RawEvents groups optional raw event and attribute copies within this transaction.
 	RawEvents *rawEventBatch
 	// DeferStats batches append-only statistics; activity still flushes per block.
@@ -56,6 +60,10 @@ func (s *Syncer) applyBulkWindow(ctx context.Context, blocks []*BlockBundle, tip
 	if len(blocks) == 0 {
 		return nil
 	}
+	if s.chainID == protocol.TestnetChainID && blocks[0].Height <= protocol.V024TestnetHeight &&
+		blocks[len(blocks)-1].Height >= protocol.V024TestnetHeight {
+		return fmt.Errorf("v0.24 activation must be applied outside a bulk window")
+	}
 	ctx, finish := s.startIngestTiming(ctx, blocks, true)
 	outcome := "failed"
 	defer func() { finish(outcome) }()
@@ -63,7 +71,7 @@ func (s *Syncer) applyBulkWindow(ctx context.Context, blocks []*BlockBundle, tip
 	defer next("")
 	next("begin")
 
-	tx, err := s.pool.Pool.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := s.pool.Writer().BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("bulk begin tx h=%d: %w", blocks[0].Height, err)
 	}
@@ -104,7 +112,11 @@ func (s *Syncer) applyBulkWindow(ctx context.Context, blocks []*BlockBundle, tip
 		}
 	}
 
+	if err := readmodel.Lock(ctx, tx); err != nil {
+		return err
+	}
 	opts := applyOpts{
+		workQueue:                 &events.WorkQueue{FullRefresh: s.cfg.BulkDeferProjections},
 		SkipCurrentBlockHeartbeat: true,
 		SkipCursorUpsert:          true,
 		SkipStatementTimeout:      true,

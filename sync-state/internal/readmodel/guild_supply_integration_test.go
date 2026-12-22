@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"sync-state/internal/buffers"
 )
 
 func TestGuildSupplyIncludesGenesisEscrowAndOnlyAlphaCollateral(t *testing.T) {
@@ -64,5 +66,64 @@ FROM structs.api_leaderboard_player WHERE player_id=$1`, player).Scan(&correct);
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM structs.asset_owner WHERE address=$1`, escrow).Scan(&attributed); err != nil || attributed != 0 {
 			t.Fatalf("protected escrow incorrectly attributed: count=%d err=%v", attributed, err)
 		}
+	})
+}
+
+// A guild with 1,024 token holders should touch none of them on rename,
+// and all of them once when supply and collateral change together.
+func TestV024ProjectionRenameAndRedemption(t *testing.T) {
+	integrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+		const guild, pool, denom = "0-995201", "rename-pool", "uguild.0-995201"
+		seedIsolatedGuild(t, ctx, tx, guild, "original")
+		if _, err := tx.Exec(ctx, `INSERT INTO structs.address_tag(address,label,entry)
+VALUES ($1,'Type','Bank Collateral Pool'),($1,'GuildId',$2)`, pool, guild); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO structs.player(id,index,username,guild_id,primary_address,created_at,updated_at)
+SELECT '1-'||n,n,'holder'||n,$1,'structs1holder'||n,NOW(),NOW() FROM generate_series(8200001,8201024) n`, guild); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO structs.api_inventory(owner_type,owner_id,denom,balance)
+SELECT 'player',id,$2,1 FROM structs.player WHERE guild_id=$1`, guild, denom); err != nil {
+			t.Fatal(err)
+		}
+		seedIsolatedLedger(t, ctx, tx, "rename-module", "2048", "minted", "credit", denom, 1)
+		seedIsolatedLedger(t, ctx, tx, pool, "2048", "received", "credit", "ualpha", 1)
+		refresh := func(d *Dirty, n int, name string, value float64) {
+			t.Helper()
+			window := NewDirty()
+			window.Merge(d)
+			if err := Expand(ctx, tx, window); err != nil {
+				t.Fatal(err)
+			}
+			if len(window.Players) != n || len(window.InventoryPlayerIDs()) != 0 {
+				t.Fatalf("refreshing %d players (%d inventories), want %d players only", len(window.Players), len(window.InventoryPlayerIDs()), n)
+			}
+			for _, f := range []func(context.Context, pgx.Tx, *Dirty) error{recomputeGuildBank, recomputePlayers, recomputeGuilds} {
+				if err := f(ctx, tx, window); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var count int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM structs.api_leaderboard_player p
+JOIN structs.api_leaderboard_guild g USING(guild_id) WHERE g.guild_id=$1 AND g.onchain_name=$2
+AND g.player_count=1024 AND p.alpha_value=$3`, guild, name, value).Scan(&count); err != nil || count != 1024 {
+				t.Fatalf("expected all holders at value %g with guild name %s, got %d: %v", value, name, count, err)
+			}
+		}
+		d := NewDirty()
+		d.Guild(guild)
+		refresh(d, 1024, "original", 1)
+		if _, err := tx.Exec(ctx, `UPDATE structs.guild SET name='renamed' WHERE id=$1`, guild); err != nil {
+			t.Fatal(err)
+		}
+		d = NewDirty()
+		d.GuildLabel(guild)
+		refresh(d, 0, "renamed", 1)
+		seedIsolatedLedger(t, ctx, tx, "rename-module", "1024", "burned", "debit", denom, 2)
+		seedIsolatedLedger(t, ctx, tx, pool, "512", "sent", "debit", "ualpha", 2)
+		d = NewDirty()
+		d.Ledger([]buffers.LedgerRow{{Address: "rename-module", Action: "burned", Denom: denom}, {Address: pool, Action: "sent", Denom: "ualpha"}})
+		refresh(d, 1024, "renamed", 1.5)
 	})
 }

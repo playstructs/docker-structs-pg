@@ -17,6 +17,7 @@ import (
 	"sync-state/internal/events"
 	"sync-state/internal/genesis"
 	"sync-state/internal/influence"
+	"sync-state/internal/protocol"
 	"sync-state/internal/readmodel"
 	"sync-state/internal/reprocess"
 	"sync-state/internal/rpc"
@@ -190,7 +191,16 @@ func runVerify(ctx context.Context, cfg Config, stdout, stderr io.Writer) int {
 		}
 	}
 
+	var snapshotURL string
+	if cfg.VerifyV024Snapshot {
+		if cfg.LCDURL == "" || cfg.VerifyErrorsOnly {
+			fmt.Fprintln(stderr, "verify: -v024-snapshot requires -lcd and a full check")
+			return 2
+		}
+		snapshotURL = cfg.LCDURL
+	}
 	return verify.Run(ctx, verify.CmdInputs{
+		SnapshotURL: snapshotURL,
 		Pool:        pool.Pool,
 		RPC:         client,
 		ChainID:     chainID,
@@ -481,6 +491,20 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 		return 1
 	}
 
+	// Fence submissions before the doctor or reorg probes can block or
+	// fail. The writer lock protects this cursor through startup.
+	cursor, err := db.ReadCursor(ctx, pool.Writer(), chainID)
+	if err != nil {
+		fmt.Fprintf(stderr, "ingest: read projection boundary: %v\n", err)
+		return 1
+	}
+	if cursor.LastHeight < protocol.V024TestnetHeight && protocol.V024Active(chainID, tip) {
+		if err := db.SetStatusOnly(ctx, pool.Writer(), chainID, db.ComputeStatus(cursor.LastHeight, tip), tip-cursor.LastHeight, tip); err != nil {
+			fmt.Fprintf(stderr, "ingest: publish activation tip: %v\n", err)
+			return 1
+		}
+	}
+
 	// Unresolved handler_error_log summary. Always show even when the
 	// numbers are zero — operators learn what to look for. We only nag
 	// (and surface replay/verify hints) when there's actually something
@@ -542,6 +566,23 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stderr, "Starting sync at height %d (chain=%s, node has [%d..%d])\n",
 		start, chainID, earliest, tip)
+	if err := db.RequireEconomyCoverage(ctx, pool.Pool, cursor); err != nil {
+		fmt.Fprintf(stderr, "ingest: %v\n", err)
+		return 1
+	}
+	if chainID == protocol.TestnetChainID {
+		if err := db.CheckV024Schema(ctx, pool.Pool); err != nil {
+			fmt.Fprintf(stderr, "ingest: v0.24 schema: %v\n", err)
+			return 1
+		}
+		if err := db.RequireV024Coverage(ctx, pool.Pool, cursor, start); err != nil {
+			fmt.Fprintf(stderr, "ingest: %v\n", err)
+			return 1
+		}
+	}
+	// After activation LCD attributes can mask expired jobs. Keep those
+	// projections out of raw state. Rank and queue reads are height-pinned.
+	legacySweeps := !protocol.V024Active(chainID, max(tip, cursor.TipHeight, cursor.LastHeight))
 
 	// Genesis import gate. There are three states:
 	//   1. genesis_log has a row for this chain → nothing to do.
@@ -616,11 +657,22 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Player guild_rank sweep disabled (-player-rank-sweep=false).")
 	}
 
+	if cfg.PlanetAttributeSweep && chainID == protocol.TestnetChainID && cursor.LastHeight >= protocol.V022TestnetHeight {
+		count, err := backfill.FillPlanetQueues(ctx, backfill.PlanetAttributeInputs{
+			ChainID: chainID, Pool: pool.Pool, LCDBase: cfg.LCDURL, PageLimit: cfg.LCDPageLimit,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "WARN: planet queue backfill skipped at %d: %v. Missing fields remain unknown until a snapshot or EventPlanet.\n", cursor.LastHeight, err)
+		} else if count > 0 {
+			fmt.Fprintf(stderr, "Planet queue backfill at %d: %d planets\n", cursor.LastHeight, count)
+		}
+	}
+
 	// Planet attribute re-seed. EventPlanetAttribute only rewrites when
 	// val changes, so a missed block range (ore-clock cutover, crash)
 	// leaves stale ore clocks that poison view.work. Reconcile the full
 	// LCD store before handlers run; unreachable LCD is a warning.
-	if cfg.PlanetAttributeSweep {
+	if cfg.PlanetAttributeSweep && legacySweeps {
 		report, serr := backfill.SweepPlanetAttributes(ctx, backfill.PlanetAttributeInputs{
 			ChainID:   chainID,
 			Pool:      pool.Pool,
@@ -633,6 +685,8 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 		} else {
 			backfill.PrintPlanetAttributeReport(stderr, report)
 		}
+	} else if !legacySweeps {
+		fmt.Fprintln(stderr, "Planet attribute sweep skipped at the v0.24 boundary to preserve raw production state.")
 	} else {
 		fmt.Fprintln(stderr, "Planet attribute sweep disabled (-planet-attribute-sweep=false).")
 	}
@@ -642,7 +696,7 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 	// orphaned rows accumulate until the destroy-path cleanup landed.
 	// Going-forward cleanups happen in the status-attribute handler;
 	// this sweep clears the historical pile and is a no-op once clean.
-	{
+	if legacySweeps {
 		report, serr := backfill.SweepStaleDefenders(ctx, pool.Pool)
 		if serr != nil {
 			fmt.Fprintf(stderr, "WARN: stale defender sweep skipped: %v\n", serr)
@@ -669,16 +723,7 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 	// available to trigger an ordinary per-block refresh.
 	var indexedHeight int64
 	var indexedTime *time.Time
-	cursor, cerr := db.ReadCursor(ctx, pool.Pool, chainID)
-	if cerr != nil {
-		fmt.Fprintf(stderr, "ingest: read projection boundary: %v\n", cerr)
-		return 1
-	}
 	indexedHeight = cursor.LastHeight
-	if err := db.RequireEconomyCoverage(ctx, pool.Pool, cursor); err != nil {
-		fmt.Fprintf(stderr, "ingest: %v\n", err)
-		return 1
-	}
 	t := cursor.LastBlockTime
 	indexedTime = &t
 	needed, berr := readmodel.NeedsBackfill(ctx, pool.Pool, indexedHeight)
@@ -692,7 +737,7 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "API projection backfill deferred: %d blocks behind tip; api_* rebuilds once bulk catch-up completes.\n",
 			tip-indexedHeight)
 	} else if needed {
-		report, berr := readmodel.Backfill(ctx, pool.Pool, indexedHeight, indexedTime)
+		report, berr := readmodel.Backfill(ctx, pool.Writer(), indexedHeight, indexedTime)
 		if berr != nil {
 			fmt.Fprintf(stderr, "ingest: API projection backfill: %v\n", berr)
 			return 1
@@ -711,6 +756,7 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 		router.Count())
 
 	syncer := NewSyncer(cfg, client, pool, router, chainID)
+	syncer.activationObserved = protocol.V024Active(chainID, max(tip, cursor.TipHeight))
 	if deferBackfill {
 		syncer.WithStaleProjections()
 	}

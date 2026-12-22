@@ -18,6 +18,7 @@ import (
 type Pool struct {
 	Pool     *pgxpool.Pool
 	lockConn *pgx.Conn
+	lockDSN  string
 	lockKey  string
 	lockID   int64
 }
@@ -53,9 +54,41 @@ func New(ctx context.Context, dsn string, maxConns int, chainID string) (*Pool, 
 	return &Pool{
 		Pool:     pool,
 		lockConn: lockConn,
+		lockDSN:  dsn,
 		lockKey:  "sync-state-" + chainID,
 		lockID:   lockID,
 	}, nil
+}
+
+// Writer must only be used by the serial ingest loop. Bind commits to the
+// advisory lock's session so a reset cannot leave a detached writer applying
+// blocks on another backend. Test and maintenance pools may be unpinned.
+func (p *Pool) Writer() interface {
+	Querier
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+} {
+	if p.lockConn != nil {
+		return p.lockConn
+	}
+	return p.Pool
+}
+
+// RestoreWriter runs only between windows, with no outstanding writer tx.
+// A replacement session must win the same lock before reading the cursor.
+func (p *Pool) RestoreWriter(ctx context.Context, chainID string) error {
+	if p.lockConn == nil {
+		return nil
+	}
+	if !p.lockConn.IsClosed() && p.lockConn.Ping(ctx) == nil {
+		return nil
+	}
+	_ = p.lockConn.Close(ctx)
+	conn, _, err := acquireWriterLock(ctx, p.lockDSN, chainID)
+	if err != nil {
+		return err
+	}
+	p.lockConn = conn
+	return nil
 }
 
 // Close releases the writer lock and shuts the pool down.

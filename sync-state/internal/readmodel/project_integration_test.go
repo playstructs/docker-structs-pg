@@ -413,8 +413,8 @@ ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val`, p1, p2, sub); err != nil {
 		if err := Expand(ctx, tx, d); err != nil {
 			t.Fatal(err)
 		}
-		if _, ok := d.Players[p1]; !ok {
-			t.Fatalf("expand missed player %s: %v", p1, d.Players)
+		if len(d.Players) != 0 || len(d.InventoryOwnerIDs()) != 0 {
+			t.Fatalf("grid capacity invalidated player balances: %v", d.Players)
 		}
 		if _, ok := d.Substations[sub]; !ok {
 			t.Fatalf("expand missed substation %s: %v", sub, d.Substations)

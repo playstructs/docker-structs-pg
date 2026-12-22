@@ -71,7 +71,8 @@ ON CONFLICT (id) DO UPDATE
     OR structs.guild.rank_purchase_base_price                IS DISTINCT FROM EXCLUDED.rank_purchase_base_price
     OR structs.guild.rank_purchase_step_increase             IS DISTINCT FROM EXCLUDED.rank_purchase_step_increase
     OR structs.guild.rank_purchase_minimum_rank              IS DISTINCT FROM EXCLUDED.rank_purchase_minimum_rank
-    OR structs.guild.join_by_rank_purchase_enabled           IS DISTINCT FROM EXCLUDED.join_by_rank_purchase_enabled`
+    OR structs.guild.join_by_rank_purchase_enabled           IS DISTINCT FROM EXCLUDED.join_by_rank_purchase_enabled
+ RETURNING OLD.id IS NULL, OLD.owner, OLD.name IS DISTINCT FROM NEW.name`
 
 func (guildHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw json.RawMessage) error {
 	p, err := payload.DecodeVersioned[payload.Guild](raw, bctx.V022Active(),
@@ -83,10 +84,8 @@ func (guildHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, ra
 		return fmt.Errorf("guild: empty id")
 	}
 	var previousOwner *string
-	if err := tx.QueryRow(ctx, `SELECT owner FROM structs.guild WHERE id=$1`, p.ID).Scan(&previousOwner); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
-	}
-	if _, err := tx.Exec(ctx, guildUpsertSQL,
+	var created, nameChanged bool
+	err = tx.QueryRow(ctx, guildUpsertSQL,
 		p.ID,
 		p.Index.Int64(),
 		payload.NullableText(p.Endpoint),
@@ -107,16 +106,29 @@ func (guildHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, ra
 		p.RankPurchaseStepIncrease.PgValue(),
 		p.RankPurchaseMinimumRank.PgValue(),
 		p.JoinByRankPurchaseEnabled,
-	); err != nil {
+	).Scan(&created, &previousOwner, &nameChanged)
+	changed := err == nil
+	if !changed && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("guild upsert id=%s: %w", p.ID, err)
 	}
 	if err := upsertPlayerObject(ctx, tx, p.ID, p.Owner); err != nil {
 		return err
 	}
-	bctx.Dirty.Guild(p.ID)
-	if previousOwner != nil && *previousOwner != p.Owner {
-		bctx.Dirty.Player(*previousOwner)
+	if created {
+		if bctx.V024Active() {
+			// A successful founding always provisions the deterministic depot.
+			if !ownerIDPattern.MatchString(p.ID) || p.ID[0] != '0' {
+				return fmt.Errorf("guild: invalid id %q", p.ID)
+			}
+			bctx.Dirty.Depot("12-" + p.ID[2:])
+		}
+		bctx.Dirty.Guild(p.ID)
+	} else if nameChanged {
+		bctx.Dirty.GuildLabel(p.ID)
 	}
-	bctx.Dirty.Player(p.Owner)
+	if changed && derefStr(previousOwner) != p.Owner {
+		bctx.Dirty.Player(derefStr(previousOwner))
+		bctx.Dirty.Player(p.Owner)
+	}
 	return nil
 }

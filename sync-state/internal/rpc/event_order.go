@@ -20,6 +20,8 @@ type PositionedEvent struct {
 	Event                         Event
 	Phase                         ExecutionPhase
 	TxIndex, EventIndex, MsgIndex int
+	// AuthzPath retains each MsgExec index in SDK emission order (inner to outer).
+	AuthzPath string
 }
 
 func PositionEvent(ev Event, txIndex, eventIndex int) (PositionedEvent, error) {
@@ -29,6 +31,14 @@ func PositionEvent(ev Event, txIndex, eventIndex int) (PositionedEvent, error) {
 	}
 	seen := make(map[string]bool, 2)
 	for _, attr := range ev.Attributes {
+		if attr.Key == "authz_msg_index" {
+			n, err := strconv.ParseUint(attr.Value, 10, 64)
+			if err != nil || strconv.FormatUint(n, 10) != attr.Value || txIndex < 0 {
+				return p, fmt.Errorf("invalid authz_msg_index %q", attr.Value)
+			}
+			p.AuthzPath += "/" + attr.Value
+			continue
+		}
 		if attr.Key != "mode" && attr.Key != "msg_index" {
 			continue
 		}

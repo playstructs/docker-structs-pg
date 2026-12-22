@@ -1,5 +1,7 @@
 # docker-structs-pg
 
+See [the v0.24.0 indexer release guide](sync-state/docs/v0.24.0.md) for schema pairing, activation at testnet block 4,796,000 and replay checks.
+
 [Docker](https://www.docker.com) container for running the [Structs Postgres Database](https://github.com/playstructs/structs-pg/). 
 
 Docker Hub: [https://hub.docker.com/r/structs/structs-pg/](https://hub.docker.com/r/structs/structs-pg/)
@@ -9,11 +11,19 @@ In the distant future the species of the galaxy are embroiled in a race for Alph
 
 # How to Build
 
-```
+Set `STRUCTS_PG_REF` to the full lowercase commit SHA of the published
+`structs-pg` revision paired with this writer. The build checks the fetched
+commit and the complete v0.24 Sqitch plan through `v024-reactor-readiness`.
+
+```sh
 git clone git@github.com:playstructs/docker-structs-pg.git
 cd docker-structs-pg
-docker build .
+docker build --build-arg STRUCTS_PG_REF="${STRUCTS_PG_REF:?set the schema commit SHA}" .
 ```
+
+Migration jobs follow `main` by default. Use `STRUCTS_PG_MIGRATION_MODE=pinned`
+to run the bundled revision and verify the deployed changes as described in
+the [release guide](sync-state/docs/v0.24.0.md).
 
 # How to Use this Image
 
@@ -132,11 +142,7 @@ Deploy structs-pg migration `grid-connection-capacity-maximum-20261114` before
 starting this writer. It adds the cap value constraint, legacy SQL ingestion,
 label repair, and exact GRASS formatting. `planet-sector-20261110` remains required.
 
-The default `STRUCTS_PG_REF` pins `b231d7ff7b856cfde0302260d73058a34dca3723`,
-which contains that migration. Push the structs-pg commit before building this
-image so the build can fetch it. Custom schema pins must also contain the migration.
-Do not deploy the updated writer with an image containing only the old schema.
-Stop the old writer, migrate/verify, then start the new image before height 3,621,500.
+The image build checks for this migration alongside the v0.24 requirements.
 
 Verification: `go test ./...` in `sync-state`; against an isolated migrated DB,
 set `INTEGRATION_DATABASE_URL` and run `go test ./internal/events -run

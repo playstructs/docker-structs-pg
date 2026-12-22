@@ -202,8 +202,9 @@ And the per-address negative-balance audit query goes to zero:
 ```sql
 WITH bal AS (
   SELECT address, denom,
-         SUM(CASE direction WHEN 'credit' THEN amount ELSE -amount END) AS net
+         SUM(CASE direction WHEN 'credit' THEN amount_p ELSE -amount_p END) AS net
     FROM structs.ledger
+   WHERE NOT structs.is_depot_struct(denom,action)
    GROUP BY address, denom
 )
 SELECT COUNT(*) AS rows_negative FROM bal WHERE net < 0;

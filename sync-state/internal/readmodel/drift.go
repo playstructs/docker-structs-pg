@@ -68,7 +68,7 @@ SELECT DISTINCT owner_type::text, owner_id, denom
 		case "player":
 			dirty.Player(k.ownerID)
 		case "guild":
-			dirty.Guild(k.ownerID)
+			dirty.GuildInventory(k.ownerID)
 		}
 	}
 	dirty.inventoryPlayers = cloneSet(dirty.Players)

@@ -12,7 +12,7 @@ package payload
 //	{typeId}-{objectId}@{playerId}              -- non-address types
 //	{typeId}-{address}                          -- type 8 (address)
 //
-// where typeId is one of 0..11 (see object_type table). For type 8,
+// where typeId is one of 0..12 (12 since v0.24). For type 8,
 // object_id and player_id are derived by looking up
 // structs.player_address.player_id where address = the typeId's segment.
 type Permission struct {

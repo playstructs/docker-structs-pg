@@ -11,11 +11,13 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"sync-state/internal/backfill"
 	"sync-state/internal/bank"
 	"sync-state/internal/buffers"
 	"sync-state/internal/db"
 	"sync-state/internal/events"
 	"sync-state/internal/influence"
+	"sync-state/internal/protocol"
 	"sync-state/internal/readmodel"
 	"sync-state/internal/rpc"
 	"sync-state/internal/staking"
@@ -35,6 +37,7 @@ type BlockBundle struct {
 	FinalizeBlockEvents []rpc.Event
 	FetchDuration       time.Duration // Fetch, JSON decode and bundle validation; overlaps other fetches.
 	FetchedAt           time.Time
+	legacy              *backfill.V024Legacy
 }
 
 // applyBlock writes everything for one block in a single PG transaction:
@@ -62,8 +65,20 @@ func (s *Syncer) applyBlock(ctx context.Context, bundle *BlockBundle, tipHeight 
 	defer func() { finish(outcome) }()
 	next := timing.Phases(ctx)
 	defer next("")
+	// Both tip ingest and catch-up stream H as a single block. Fetch the
+	// final, height-pinned native state before taking projection locks.
+	if bundle.ChainID == protocol.TestnetChainID && bundle.Height == protocol.V024TestnetHeight {
+		next("legacy_snapshot")
+		legacy, err := backfill.PrepareV024Legacy(ctx, backfill.PlanetAttributeInputs{
+			Pool: s.pool.Pool, ChainID: bundle.ChainID, LCDBase: s.cfg.LCDURL, PageLimit: s.cfg.LCDPageLimit,
+		})
+		if err != nil {
+			return fmt.Errorf("legacy snapshot h=%d: %w", bundle.Height, err)
+		}
+		bundle.legacy = legacy
+	}
 	next("begin")
-	tx, err := s.pool.Pool.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := s.pool.Writer().BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("begin tx h=%d: %w", bundle.Height, err)
 	}
@@ -86,6 +101,14 @@ func (s *Syncer) applyBlock(ctx context.Context, bundle *BlockBundle, tipHeight 
 	}
 	if err != nil {
 		return err
+	}
+	// The H transaction can take minutes. Don't advertise transaction
+	// readiness with its pre-fetch tip. Run samples /status again immediately
+	// after commit, including in one-shot mode.
+	if bundle.ChainID == protocol.TestnetChainID && bundle.Height == protocol.V024TestnetHeight && db.ComputeStatus(bundle.Height, tipHeight) == db.StatusCurrent {
+		if err := db.SetStatusOnly(ctx, tx, bundle.ChainID, db.StatusSyncing, tipHeight-bundle.Height, tipHeight); err != nil {
+			return fmt.Errorf("hold activation readiness: %w", err)
+		}
 	}
 	next("commit")
 	outcome = "commit_unconfirmed"
@@ -125,12 +148,35 @@ func (s *Syncer) applyBlockInTx(ctx context.Context, tx pgx.Tx, bundle *BlockBun
 		}
 	}
 
-	next("projection_lock")
-	if err := readmodel.Lock(ctx, tx); err != nil {
-		return nil, err
+	if opts.workQueue == nil {
+		next("projection_lock")
+		if err := readmodel.Lock(ctx, tx); err != nil {
+			return nil, err
+		}
 	}
 	numEvents := 0
 	dirty := readmodel.NewDirty()
+	v024 := protocol.V024Active(bundle.ChainID, bundle.Height)
+	activation := v024 && bundle.Height == protocol.V024TestnetHeight
+	if v024 && opts.ReconcileCurrentBlock {
+		return nil, fmt.Errorf("v0.24 events require ordered replay from the preceding checkpoint")
+	}
+	if activation {
+		if opts.DeferProjections {
+			return nil, fmt.Errorf("v0.24 activation requires a standalone block")
+		}
+		// The activation census joins the entire attribute history twice.
+		// A parallel hash can exhaust Docker's shared memory before it
+		// spills. Keep these one-time checks local to the writer backend.
+		if _, err := tx.Exec(ctx, "SET LOCAL max_parallel_workers_per_gather = 0"); err != nil {
+			return nil, fmt.Errorf("configure activation checks: %w", err)
+		}
+		if err := events.StartDepotBlock(ctx, tx, events.BlockContext{
+			ChainID: bundle.ChainID, Height: bundle.Height, BlockTime: bundle.BlockTime, Dirty: dirty, Buf: buf,
+		}); err != nil {
+			return nil, fmt.Errorf("prepare depot migration: %w", err)
+		}
+	}
 	if opts.ReconcileCurrentBlock {
 		next("reconcile_boundary")
 		if err := s.reconcileCurrentBoundary(ctx, tx, bundle, dirty); err != nil {
@@ -143,8 +189,39 @@ func (s *Syncer) applyBlockInTx(ctx context.Context, tx pgx.Tx, bundle *BlockBun
 		return nil, err
 	}
 	next("dispatch")
-	if err := s.dispatchEvents(ctx, tx, bundle, buf, dirty, &pendingErrs, &numEvents, tracker); err != nil {
+	matched, err := bank.MatchBlock(bundle.ChainID, bundle.Height, bundle.FinalizeBlockEvents, bundle.TxResults)
+	if err != nil {
+		pendingErrs = append(pendingErrs, events.HandlerError{CompositeKey: "bank.match_block", Error: err.Error(), Severity: events.SeverityError})
+		return nil, fmt.Errorf("bank matching h=%d: %w", bundle.Height, err)
+	}
+	if err := s.dispatchEvents(ctx, tx, bundle, matched, buf, dirty, &pendingErrs, &numEvents, opts.workQueue, tracker); err != nil {
 		return nil, fmt.Errorf("dispatch h=%d: %w", bundle.Height, err)
+	}
+	if activation && bundle.legacy != nil {
+		next("legacy_reconciliation")
+		if err := bundle.legacy.Apply(ctx, tx); err != nil {
+			return nil, fmt.Errorf("legacy reconciliation h=%d: %w", bundle.Height, err)
+		}
+	}
+	if v024 {
+		if err := events.FinalizeWork(ctx, tx, bundle.ChainID, bundle.Height, bundle.BlockTime, dirty); err != nil {
+			return nil, fmt.Errorf("finalize work h=%d: %w", bundle.Height, err)
+		}
+		if activation {
+			if err := db.ConfirmDepotSkips(ctx, tx, s.client); err != nil {
+				return nil, fmt.Errorf("depot migration h=%d: %w", bundle.Height, err)
+			}
+		}
+		if err := events.FinishDepotBlock(ctx, tx, events.BlockContext{
+			ChainID: bundle.ChainID, Height: bundle.Height, BlockTime: bundle.BlockTime, Dirty: dirty, Buf: buf,
+		}); err != nil {
+			return nil, fmt.Errorf("finalize depots h=%d: %w", bundle.Height, err)
+		}
+		if err := events.ProjectV024Settlements(ctx, tx, events.BlockContext{
+			ChainID: bundle.ChainID, Height: bundle.Height, BlockTime: bundle.BlockTime,
+		}, bundle.RawTxs, bundle.TxResults, matched.Packets); err != nil {
+			return nil, fmt.Errorf("settlements h=%d: %w", bundle.Height, err)
+		}
 	}
 
 	next("influence_finish")
@@ -157,7 +234,7 @@ func (s *Syncer) applyBlockInTx(ctx context.Context, tx pgx.Tx, bundle *BlockBun
 	// transaction, and restoring the snapshot discards any partial legs.
 	bankBufSnap := buf.Snapshot()
 	next("bank")
-	if err := bank.ProcessBlock(buf, bundle.Height, bundle.BlockTime, bundle.ChainID, bundle.FinalizeBlockEvents, bundle.TxResults); err != nil {
+	if err := matched.Process(buf, bundle.BlockTime); err != nil {
 		buf.Restore(bankBufSnap)
 		pendingErrs = append(pendingErrs, events.HandlerError{
 			CompositeKey: "bank.process_block",
@@ -200,6 +277,11 @@ func (s *Syncer) applyBlockInTx(ctx context.Context, tx pgx.Tx, bundle *BlockBun
 	if err := db.RecordEconomyCoverage(ctx, tx, bundle.ChainID, bundle.Height, bundle.BlockHashHex); err != nil {
 		return nil, fmt.Errorf("economy source coverage h=%d: %w", bundle.Height, err)
 	}
+	if v024 {
+		if err := db.RecordV024Coverage(ctx, tx, bundle.ChainID, bundle.Height, bundle.BlockHashHex); err != nil {
+			return nil, err
+		}
+	}
 	res := &blockApplyResult{}
 	next("projections")
 	if opts.ReconcileCurrentBlock {
@@ -209,6 +291,10 @@ func (s *Syncer) applyBlockInTx(ctx context.Context, tx pgx.Tx, bundle *BlockBun
 	} else if opts.DeferProjections {
 		res.Dirty = dirty
 		res.LedgerDeltas = deltas
+	} else if activation {
+		if err := readmodel.RefreshActivation(ctx, tx, dirty, bundle.Height, bundle.BlockTime, deltas); err != nil {
+			return nil, fmt.Errorf("activation projections: %w", err)
+		}
 	} else if err := readmodel.Recompute(ctx, tx, dirty, bundle.Height, bundle.BlockTime, readmodel.InventoryFromDeltas(deltas)); err != nil {
 		return nil, fmt.Errorf("api projections h=%d: %w", bundle.Height, err)
 	}
@@ -283,21 +369,29 @@ func (s *Syncer) applyBlockInTx(ctx context.Context, tx pgx.Tx, bundle *BlockBun
 //
 // Within an event we walk attributes in attribute order, dedup'd by key
 // (keep first occurrence) to match cache.attributes's UNIQUE constraint.
-func (s *Syncer) dispatchEvents(ctx context.Context, tx pgx.Tx, b *BlockBundle, buf *buffers.Buffer, dirty *readmodel.Dirty, errs *[]events.HandlerError, numEvents *int, trackers ...*influence.Tracker) error {
+func (s *Syncer) dispatchEvents(ctx context.Context, tx pgx.Tx, b *BlockBundle, matched *bank.MatchedBlock, buf *buffers.Buffer, dirty *readmodel.Dirty, errs *[]events.HandlerError, numEvents *int, queue *events.WorkQueue, trackers ...*influence.Tracker) error {
 	bctx := events.BlockContext{
 		ChainID:   b.ChainID,
 		Height:    b.Height,
+		BlockHash: b.BlockHashHex,
 		BlockTime: b.BlockTime,
 		TipHeight: b.Height, // applyBlock tracks tipHeight separately; handlers don't currently need it
 		Buf:       buf,
 		Dirty:     dirty,
 	}
 
-	ordered, err := rpc.OrderedEvents(b.FinalizeBlockEvents, b.TxResults)
-	if err != nil {
-		return err
+	if bctx.V024Active() {
+		bctx.Work = events.NewWorkCoverage()
+		if queue == nil {
+			queue = &events.WorkQueue{FullRefresh: b.Height == protocol.V024TestnetHeight}
+		}
+		bctx.Work.Queue = queue
+		if err := archiveV024(ctx, tx, b, matched.Ordered); err != nil {
+			return err
+		}
 	}
-	for _, positioned := range ordered {
+	bctx.Fleets = &events.FleetActivity{}
+	for i, positioned := range matched.Ordered {
 		// Failed transactions cannot change canonical game ownership/membership.
 		// Fee/ante events still go through the existing financial processing.
 		if positioned.TxIndex >= 0 && b.TxResults[positioned.TxIndex].Code != 0 && strings.HasPrefix(positioned.Event.Type, "structs.structs.") {
@@ -316,10 +410,28 @@ func (s *Syncer) dispatchEvents(ctx context.Context, tx pgx.Tx, b *BlockBundle, 
 		bctx.TxIndex = positioned.TxIndex
 		bctx.MsgIndex = positioned.MsgIndex
 		bctx.EventIndex = positioned.EventIndex
+		bctx.DepotPaymentIndex = matched.DepotPaymentIndex(i)
 		if err := s.dispatchOneEvent(ctx, tx, bctx, positioned.Event, errs); err != nil {
 			return err
 		}
 		*numEvents++
+		if i+1 < len(matched.Ordered) {
+			next := matched.Ordered[i+1]
+			if next.Phase == bctx.Phase && next.TxIndex == bctx.TxIndex && next.MsgIndex == bctx.MsgIndex {
+				continue
+			}
+		}
+		if err := bctx.Fleets.Finish(ctx, tx, buf); err != nil {
+			*errs = append(*errs, events.HandlerError{CompositeKey: "fleet.activity", Error: err.Error(), Severity: events.SeverityError,
+				TxIndex: coordinatePtr(bctx.TxIndex), MsgIndex: coordinatePtr(bctx.MsgIndex), EventIndex: coordinatePtr(bctx.EventIndex)})
+			return err
+		}
+	}
+	if bctx.Work != nil {
+		if err := bctx.Work.Check(ctx, tx, b.Height); err != nil {
+			*errs = append(*errs, events.HandlerError{CompositeKey: "work.coverage", Error: err.Error(), Severity: events.SeverityError})
+			return err
+		}
 	}
 	return nil
 }
@@ -352,7 +464,7 @@ func (s *Syncer) dispatchOneEvent(ctx context.Context, tx pgx.Tx, bctx events.Bl
 	}
 	seen := make(map[string]struct{}, len(ev.Attributes))
 	for _, a := range ev.Attributes {
-		if a.Key == "mode" || a.Key == "msg_index" {
+		if a.Key == "mode" || a.Key == "msg_index" || a.Key == "authz_msg_index" {
 			continue
 		}
 		if _, dup := seen[a.Key]; dup {
@@ -431,7 +543,12 @@ func (s *Syncer) writeRawMirror(ctx context.Context, tx pgx.Tx, b *BlockBundle, 
 		if err != nil || len(rawTxBytes) == 0 {
 			return fmt.Errorf("invalid raw transaction %d: %v", i, err)
 		}
-		trJSON, _ := json.Marshal(tr)
+		// raw_attributes stores the first occurrence per key. The ordered
+		// event array here retains the complete nested authz path.
+		trJSON, err := json.Marshal(tr)
+		if err != nil {
+			return fmt.Errorf("marshal raw transaction result %d: %w", i, err)
+		}
 		gas, _ := strconv.ParseInt(tr.GasUsed, 10, 64)
 		var gasPtr *int64
 		if gas > 0 {

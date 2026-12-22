@@ -12,6 +12,46 @@ ROOT = Path(__file__).resolve().parents[1]
 BOUNDARY = 'table-signer-tx-20261030-authority-contract'
 
 
+class BundledSchema(unittest.TestCase):
+    def test_build_requires_complete_plan_and_scripts(self):
+        changes = ('v024-foundation', 'v024-provider', 'v024-depot', 'v024-work', 'v024-readiness',
+                   'v024-depot-ledger', 'v024-depot-history', 'v024-signer-era', 'v024-signer-context',
+                   'v024-signer-depot', 'v024-signer-markets', 'v024-signer-gates', 'v024-signer-registration',
+                   'v024-indexing', 'v024-staking-ledger', 'v024-ledger-balances', 'v024-gameplay', 'v024-signer-recovery',
+                   'v024-grid-history', 'v024-validator-claims', 'v024-reactor-readiness')
+        with tempfile.TemporaryDirectory(prefix='structs-schema-') as temp:
+            schema = Path(temp)
+            plan = schema / 'sqitch.plan'
+            lines = ''.join(f'{change} [previous] 2026-12-21\n' for change in changes)
+            plan.write_text(lines)
+            for action in ('deploy', 'verify', 'revert'):
+                (schema / action).mkdir()
+                for change in changes:
+                    (schema / action / f'{change}.sql').write_text('SELECT 1;\n')
+
+            def check():
+                return subprocess.run(['sh', str(ROOT / 'scripts/check-schema.sh'), str(schema)],
+                                      capture_output=True, text=True, timeout=8)
+
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for change in ('v024-provider', 'v024-signer-registration', 'v024-indexing',
+                           'v024-staking-ledger', 'v024-ledger-balances', 'v024-gameplay', 'v024-signer-recovery',
+                           'v024-grid-history', 'v024-validator-claims', 'v024-reactor-readiness'):
+                plan.write_text(lines.replace(change, change + '-other'))
+                result = check()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(change, result.stderr)
+            plan.write_text(lines)
+            for action in ('deploy', 'verify', 'revert'):
+                script = schema / action / 'v024-depot-history.sql'
+                script.write_text('')
+                result = check()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'{action}/v024-depot-history.sql', result.stderr)
+                script.write_text('SELECT 1;\n')
+
+
 class MigrationScripts(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='structs-migrations-')

@@ -218,3 +218,61 @@ func TestClaimAuthorityRequiresRebuildAndSurvivesInvalidation(t *testing.T) {
 		}
 	})
 }
+
+// Zero remains in ledger history after sending the last voucher. Only a
+// nonzero unpriced position makes the player's total unknown.
+func TestUnpricedVoucherValue(t *testing.T) {
+	integrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+		const player = "1-996108"
+		seedIsolatedPlayer(t, ctx, tx, player, "voucher-value", "", "")
+		d := NewDirty()
+		d.Player(player)
+		if _, err := tx.Exec(ctx, `INSERT INTO structs.api_inventory(owner_type,owner_id,denom,balance)
+VALUES('player',$1,'ualpha',42), ('player',$1,'ibc/ABC',0)`, player); err != nil {
+			t.Fatal(err)
+		}
+		for _, balance := range []int{0, 1, -1, 0} {
+			if _, err := tx.Exec(ctx, `UPDATE structs.api_inventory SET balance=$2 WHERE owner_id=$1 AND denom='ibc/ABC'`, player, balance); err != nil {
+				t.Fatal(err)
+			}
+			if err := recomputePlayers(ctx, tx, d); err != nil {
+				t.Fatal(err)
+			}
+			var ok bool
+			if err := tx.QueryRow(ctx, `SELECT alpha_balance=42 AND alpha_value IS NOT DISTINCT FROM CASE WHEN $2::boolean THEN 42 END FROM structs.api_leaderboard_player WHERE player_id=$1`, player, balance == 0).Scan(&ok); err != nil || !ok {
+				t.Fatalf("balance %v: %v", balance, err)
+			}
+		}
+	})
+}
+
+func TestValidatorHistoryIsNotADelegatorClaim(t *testing.T) {
+	integrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+		const operator = "structsvaloper1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+		const wallet = "structs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+		// Reproduce the pre-repair cache, including a genuinely unknown
+		// account. Only the validator's synthetic claim should be retired.
+		if _, err := tx.Exec(ctx, `INSERT INTO structs.api_inventory(owner_type,owner_id,denom,balance)
+VALUES ('address',$1,'ualpha.infused',NULL),('address',$2,'ualpha.defusing',NULL)
+ON CONFLICT DO NOTHING`, operator, wallet); err != nil {
+			t.Fatal(err)
+		}
+		d := NewDirty()
+		d.Address(operator)
+		d.Address(wallet)
+		if err := applyInventoryDeltas(ctx, tx, d, []buffers.LedgerDelta{
+			{Address: operator, Denom: "ualpha.infused", Delta: "40"},
+			{Address: operator, Denom: "ualpha", Delta: "5"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var ok bool
+		if err := tx.QueryRow(ctx, `SELECT
+  count(*) FILTER (WHERE owner_id=$1 AND denom IN ('ualpha.infused','ualpha.defusing'))=0
+  AND count(*) FILTER (WHERE owner_id=$1 AND denom='ualpha' AND balance=5)=1
+  AND count(*) FILTER (WHERE owner_id=$2 AND balance IS NULL)=2
+FROM structs.api_inventory WHERE owner_type='address' AND owner_id IN ($1,$2)`, operator, wallet).Scan(&ok); err != nil || !ok {
+			t.Fatalf("unexpected incremental validator or wallet balance: %v", err)
+		}
+	})
+}

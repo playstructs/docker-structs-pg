@@ -24,7 +24,7 @@ import (
 // (object_type, object_index, object_id, player_id). Grammar:
 //
 //	{typeId}-{rest}
-//	typeId ∈ {0..11}    -- maps to object_type label (see objectType labels)
+//	typeId ∈ {0..12}    -- maps to object_type label (12 since v0.24)
 //
 // For typeId != 8:
 //
@@ -90,6 +90,20 @@ func (permissionHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContex
 	// player_address mapping. Look up once and bind to both.
 	objectID := decoded.objectIDLiteral
 	playerID := decoded.playerIDLiteral
+	if bctx.V024Active() {
+		switch decoded.typeID {
+		case "5":
+			return fmt.Errorf("permission: retired struct grant %q", p.PermissionID)
+		case "12":
+			if !depotIDPattern.MatchString(objectID) || !strings.HasPrefix(playerID, "1-") ||
+				!ownerIDPattern.MatchString(playerID) || val & ^(2|16|1024) != 0 {
+				return fmt.Errorf("permission: invalid depot grant %q", p.PermissionID)
+			}
+		}
+	} else if decoded.typeID == "12" {
+		// Reserved pre-upgrade keys retain their legacy decoding until revoked at H.
+		decoded.objectType = ""
+	}
 	if decoded.typeID == addressTypeID {
 		var resolved string
 		err := tx.QueryRow(ctx, permissionAddressLookupSQL, decoded.objectIndex).Scan(&resolved)
@@ -135,6 +149,7 @@ var permissionTypeLabels = map[string]string{
 	"9":  "fleet",
 	"10": "provider",
 	"11": "agreement",
+	"12": "fleetDepot",
 }
 
 // decodedPermission is everything we need to write a structs.permission

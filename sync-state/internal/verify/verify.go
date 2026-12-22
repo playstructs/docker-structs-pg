@@ -49,9 +49,10 @@ type CheckResult struct {
 // from the subcommand. Tests construct this directly with a fixture-loaded
 // pool and a nil rpc client to exercise individual checks.
 type Inputs struct {
-	Pool    db.Querier
-	RPC     *rpc.Client // may be nil (skips checks that need a live tip)
-	ChainID string
+	SnapshotURL string // optional, only used after the v0.24 boundary
+	Pool        db.Querier
+	RPC         *rpc.Client // may be nil (skips checks that need a live tip)
+	ChainID     string
 
 	// Tunables. Defaults are filled in by NewRunner if zero.
 	LagWarn int64 // lag_blocks above which current_block_status is FAIL (default 5)
@@ -123,6 +124,7 @@ var allChecks = []checkEntry{
 	{"ledger_balance_sanity", checkLedgerBalanceSanity},
 	{"api_read_models", checkAPIReadModels},
 	{"pending_receipts", checkPendingReceipts},
+	{"ibc_ledger_coverage", checkIBCLedgerCoverage},
 }
 
 func selectChecks(opts Options) []checkEntry {

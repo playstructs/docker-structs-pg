@@ -4,13 +4,13 @@
 \set chain 'structstestnet-111'
 
 \echo
-\echo === GATE 5: ledger zero-sum invariant (per-denom credits == debits) ===
-\echo --- for native chain denoms total credit should equal total debit ---
-\echo --- (excludes 'genesis' action since that's an out-of-band credit only) ---
+\echo === GATE 5: ledger flows by denomination in base units ===
+\echo --- Transfers balance. Mint, burn and claim entries can change the net. ---
+\echo --- This first query excludes the initial genesis credits. ---
 SELECT denom,
-       SUM(CASE direction WHEN 'credit' THEN amount ELSE 0 END) AS total_credit,
-       SUM(CASE direction WHEN 'debit'  THEN amount ELSE 0 END) AS total_debit,
-       SUM(CASE direction WHEN 'credit' THEN amount ELSE -amount END) AS net,
+       SUM(CASE direction WHEN 'credit' THEN amount_p ELSE 0 END) AS total_credit,
+       SUM(CASE direction WHEN 'debit'  THEN amount_p ELSE 0 END) AS total_debit,
+       SUM(CASE direction WHEN 'credit' THEN amount_p ELSE -amount_p END) AS net,
        COUNT(*) AS n_entries
   FROM structs.ledger
  WHERE action <> 'genesis'
@@ -18,12 +18,12 @@ SELECT denom,
  ORDER BY n_entries DESC;
 
 \echo
-\echo --- including genesis (positive net per denom is the genesis allocation) ---
+\echo --- including genesis and post-genesis changes ---
 SELECT denom,
-       SUM(CASE direction WHEN 'credit' THEN amount ELSE -amount END) AS net_all_actions,
-       SUM(CASE WHEN action='genesis' AND direction='credit' THEN amount ELSE 0 END) AS from_genesis,
+       SUM(CASE direction WHEN 'credit' THEN amount_p ELSE -amount_p END) AS net_all_actions,
+       SUM(CASE WHEN action='genesis' AND direction='credit' THEN amount_p ELSE 0 END) AS from_genesis,
        SUM(CASE WHEN action='genesis' THEN 0
-                WHEN direction='credit' THEN amount ELSE -amount END) AS net_post_genesis
+                WHEN direction='credit' THEN amount_p ELSE -amount_p END) AS net_post_genesis
   FROM structs.ledger
  GROUP BY denom
  ORDER BY 2 DESC;

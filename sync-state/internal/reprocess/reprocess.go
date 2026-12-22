@@ -171,6 +171,7 @@ func replayHeight(ctx context.Context, in CmdInputs, height int64, targets []db.
 	bctx := events.BlockContext{
 		ChainID:   in.ChainID,
 		Height:    height,
+		BlockHash: block.BlockID.Hash,
 		BlockTime: block.Block.Header.Time,
 		TipHeight: height,
 		Buf:       buf,

@@ -7,6 +7,7 @@ package payload
 // amount is NUMERIC ore (no µ conversion). Bind via Numeric.PgValue() so
 // PG NUMERIC precision survives the round-trip (Go float64 would lose it).
 type OreMine struct {
+	PlayerID       string  `json:"playerId"`
 	PrimaryAddress string  `json:"primaryAddress"`
 	Amount         Numeric `json:"amount"`
 }

@@ -14,10 +14,11 @@ import (
 // CmdInputs is what the subcommand wrapper hands the runner. Mirrors the
 // runtime dependencies a Config wire-up would otherwise build inline.
 type CmdInputs struct {
-	Pool      db.Querier
-	RPC       *rpc.Client
-	ChainID   string
-	MirrorRaw bool
+	SnapshotURL string
+	Pool        db.Querier
+	RPC         *rpc.Client
+	ChainID     string
+	MirrorRaw   bool
 
 	// Mirrored knobs from sync.Config so verify owns its own behaviour
 	// without depending on the sync package (avoids an import cycle).
@@ -35,11 +36,12 @@ func Run(ctx context.Context, in CmdInputs, stdout, stderr io.Writer) int {
 		lag = 5
 	}
 	results, err := RunChecks(ctx, Inputs{
-		Pool:      in.Pool,
-		RPC:       in.RPC,
-		ChainID:   in.ChainID,
-		MirrorRaw: in.MirrorRaw,
-		LagWarn:   lag,
+		SnapshotURL: in.SnapshotURL,
+		Pool:        in.Pool,
+		RPC:         in.RPC,
+		ChainID:     in.ChainID,
+		MirrorRaw:   in.MirrorRaw,
+		LagWarn:     lag,
 	}, Options{
 		ErrorsOnly:  in.ErrorsOnly,
 		WriteReport: in.WriteReport,

@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"sync-state/internal/protocol"
 )
 
 // SyncStatus is the human-facing label sync-state writes into both
@@ -124,7 +126,8 @@ func UpsertCursor(ctx context.Context, q Querier, c Cursor) error {
 }
 
 // SetStatusOnly updates only the status / lag / tip columns. Used from the
-// tip-poll loop when there's no block being committed.
+// tip-poll loop. Propagate status changes immediately and retain a
+// bounded liveness heartbeat while the chain is idle.
 func SetStatusOnly(ctx context.Context, q Querier, chainID string, status SyncStatus, lag, tip int64) error {
 	_, err := q.Exec(ctx, `
 		UPDATE sync_state.sync_cursor
@@ -133,6 +136,10 @@ func SetStatusOnly(ctx context.Context, q Querier, chainID string, status SyncSt
 		       tip_height = $4,
 		       updated_at = NOW()
 		 WHERE chain_id = $1
-	`, chainID, string(status), lag, tip)
+		   -- Never reopen legacy submissions on a regressing RPC tip.
+           AND NOT (chain_id=$5 AND last_height<$6 AND COALESCE(tip_height,0)>=$6 AND $4<$6)
+           AND ((status,lag_blocks,tip_height) IS DISTINCT FROM ($2,$3,$4)
+		        OR updated_at < NOW() - INTERVAL '30 seconds')
+	`, chainID, string(status), lag, tip, protocol.TestnetChainID, protocol.V024TestnetHeight)
 	return err
 }

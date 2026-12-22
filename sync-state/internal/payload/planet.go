@@ -23,5 +23,9 @@ type Planet struct {
 	Status            string  `json:"status"`
 	LocationListStart string  `json:"locationListStart"`
 	LocationListEnd   string  `json:"locationListEnd"`
+	LocationListLast  *string `json:"locationListLast"`
+	LocationListCount *Uint64 `json:"locationListCount"`
+	LocationListExtra *Uint64 `json:"locationListExtra"`
+	RaidOpening       Raw     `json:"raidOpening"`
 	Name              string  `json:"name"`
 }

@@ -80,7 +80,7 @@ func (structHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, r
 		return fmt.Errorf("struct prev id=%s: %w", p.ID, err)
 	}
 
-	if _, err := tx.Exec(ctx, structUpsertSQL,
+	if err := upsertWorkTarget(ctx, tx, bctx, structUpsertSQL, p.ID, p.Owner, p.Type.Int64(), p.BuildOpening,
 		p.ID,
 		p.Index.Int64(),
 		p.Type.Int64(),

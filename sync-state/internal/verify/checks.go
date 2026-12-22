@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"sync-state/internal/db"
+	"sync-state/internal/protocol"
 )
 
 // checkCursorVsTip compares the persisted cursor's last_height to the live
@@ -590,9 +591,9 @@ func checkOrderedTimeseriesMonotonic(ctx context.Context, in Inputs) CheckResult
 	return r
 }
 
-// checkLedgerBalanceSanity counts address/denom pairs whose net ledger
-// balance is negative. Non-zero after genesis is loaded indicates missing
-// credits or handler bugs.
+// Compare exact base units. The legacy amount floors each movement
+// separately. A positive balance can still hide a missing staking leg,
+// so count unmatched receipts in the same database snapshot.
 func checkLedgerBalanceSanity(ctx context.Context, in Inputs) CheckResult {
 	r := CheckResult{}
 	if !tableExists(ctx, in.Pool, "structs", "ledger") {
@@ -600,28 +601,30 @@ func checkLedgerBalanceSanity(ctx context.Context, in Inputs) CheckResult {
 		r.Detail = "structs.ledger not deployed"
 		return r
 	}
-	var negative int64
+	var negative, gaps int64
 	err := in.Pool.QueryRow(ctx, `
 		WITH bal AS (
 			SELECT address, denom,
-			       SUM(CASE direction WHEN 'credit' THEN amount ELSE -amount END) AS net
+			       SUM(CASE direction WHEN 'credit' THEN amount_p ELSE -amount_p END) AS net
 			  FROM structs.ledger
+			 WHERE NOT structs.is_depot_struct(denom,action)
 			 GROUP BY address, denom
 		)
-		SELECT COUNT(*) FROM bal WHERE net < 0
-	`).Scan(&negative)
+		SELECT COUNT(*), (SELECT COUNT(*) FROM sync_state.staking_ledger_gaps)
+		  FROM bal WHERE net < 0
+	`).Scan(&negative, &gaps)
 	if err != nil {
 		r.Status = StatusFail
 		r.Detail = fmt.Sprintf("ledger balance scan: %v", err)
 		return r
 	}
-	r.Counts = map[string]any{"negative_balances": negative}
-	if negative > 0 {
+	r.Counts = map[string]any{"negative_balances": negative, "missing_staking_legs": gaps}
+	if negative > 0 || gaps > 0 {
 		r.Status = StatusFail
-		r.Detail = fmt.Sprintf("%d address/denom pair(s) with negative net balance", negative)
+		r.Detail = fmt.Sprintf("%d negative ledger balances, %d missing staking pool entries", negative, gaps)
 	} else {
 		r.Status = StatusPass
-		r.Detail = "no negative ledger balances"
+		r.Detail = "no negative ledger balances or missing staking pool entries"
 	}
 	return r
 }
@@ -657,6 +660,25 @@ func checkAPIReadModelsSnapshot(ctx context.Context, in Inputs) CheckResult {
 		r.Status = StatusFail
 		r.Detail = fmt.Sprintf("read cursor: %v", err)
 		return r
+	}
+	if protocol.V024Active(in.ChainID, cursor.LastHeight) {
+		var ready bool
+		if err := in.Pool.QueryRow(ctx, `SELECT COALESCE(data_ready AND protocol='v0.24.0'
+			AND indexed_height::bigint=$1,FALSE) FROM structs.api_readiness()`, cursor.LastHeight).Scan(&ready); err != nil {
+			r.Status = StatusFail
+			r.Detail = fmt.Sprintf("v0.24 readiness: %v", err)
+			return r
+		}
+		if !ready {
+			r.Status = StatusFail
+			r.Detail = "v0.24 source coverage, production clock or projections do not match the cursor"
+			return r
+		}
+		if err := db.CheckDepotCustody(ctx, in.Pool, nil); err != nil {
+			r.Status = StatusFail
+			r.Detail = fmt.Sprintf("v0.24 depot audit: %v", err)
+			return r
+		}
 	}
 	var models, stale int64
 	if err := in.Pool.QueryRow(ctx, `
@@ -811,7 +833,7 @@ SELECT
       OR a.alpha_balance IS DISTINCT FROM COALESCE(i.balance, 0)
       OR a.alpha_value IS DISTINCT FROM (
         SELECT CASE WHEN COUNT(*) FILTER (WHERE x.balance IS NULL
-          OR (x.denom NOT IN ('ualpha','ualpha.infused','ualpha.defusing','ore') AND b.ratio IS NULL)) > 0
+          OR (x.denom NOT IN ('ualpha','ualpha.infused','ualpha.defusing','ore') AND x.balance <> 0 AND b.ratio IS NULL)) > 0
           THEN NULL ELSE COALESCE(SUM(CASE
             WHEN x.denom IN ('ualpha','ualpha.infused','ualpha.defusing') THEN x.balance
             WHEN x.denom='ore' THEN 0 ELSE x.balance*b.ratio END),0) END
@@ -835,11 +857,14 @@ SELECT
       OR a.power IS DISTINCT FROM COALESCE((
            SELECT SUM(i.power_p) FROM structs.infusion i
             WHERE i.destination_id = r.id AND i.destination_type = 'reactor'), 0)) +
-  (SELECT COUNT(*) FROM structs.api_leaderboard_provider a
-   JOIN structs.provider p ON p.id = a.provider_id
-   WHERE a.owner IS DISTINCT FROM p.owner
+  (SELECT COUNT(*) FROM structs.provider p
+   LEFT JOIN structs.api_leaderboard_provider a ON p.id = a.provider_id
+   WHERE a.provider_id IS NULL OR a.owner IS DISTINCT FROM p.owner
       OR a.rate_amount IS DISTINCT FROM p.rate_amount
       OR a.rate_denom IS DISTINCT FROM p.rate_denom
+      OR a.rate_capacity IS DISTINCT FROM p.rate_capacity
+      OR a.closing IS DISTINCT FROM p.closing
+      OR a.reserve_set_aside IS DISTINCT FROM p.reserve_set_aside
       OR a.agreement_count IS DISTINCT FROM
          (SELECT COUNT(*) FROM structs.agreement ag WHERE ag.provider_id = p.id)) +
   (SELECT COUNT(*) FROM structs.api_leaderboard_substation a
@@ -853,6 +878,16 @@ SELECT
 	if err != nil {
 		r.Status = StatusFail
 		r.Detail = fmt.Sprintf("leaderboard source consistency: %v", err)
+		return r
+	}
+	if err := verifyV024Snapshot(ctx, in, cursor.LastHeight, r.Counts); err != nil {
+		r.Status = StatusFail
+		r.Detail = fmt.Sprintf("v0.24 LCD reconciliation: %v", err)
+		return r
+	}
+	if err := verifyProviderState(ctx, in, cursor.LastHeight, r.Counts); err != nil {
+		r.Status = StatusFail
+		r.Detail = fmt.Sprintf("provider settlement reconciliation: %v", err)
 		return r
 	}
 	r.Counts["orphan_rows"] = orphans

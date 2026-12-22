@@ -208,7 +208,7 @@ func TestProcessBlock_Burn(t *testing.T) {
 
 // -------- delegate --------
 
-func TestProcessBlock_Delegate_ThreeRowPattern(t *testing.T) {
+func TestProcessBlock_Delegate_IncludesPool(t *testing.T) {
 	conn := connect(t)
 	inTx(t, conn, func(tx pgx.Tx) {
 		ctx := context.Background()
@@ -217,7 +217,8 @@ func TestProcessBlock_Delegate_ThreeRowPattern(t *testing.T) {
 			{Key: "delegator", Value: "structs1d"},
 			{Key: "amount", Value: "1000ualpha"},
 		}}
-		if err := processAndFlush(ctx, tx, 1030, fixedTime(), nil, []rpc.TxResult{{Events: []rpc.Event{ev}}}); err != nil {
+		events := stakingMove("structs1d", bondedPool, "1000ualpha", ev)
+		if err := processAndFlush(ctx, tx, 1030, fixedTime(), nil, []rpc.TxResult{{Events: events}}); err != nil {
 			t.Fatalf("process: %v", err)
 		}
 		// 1: delegator debit ualpha
@@ -231,6 +232,9 @@ func TestProcessBlock_Delegate_ThreeRowPattern(t *testing.T) {
 		// 3: validator credit ualpha.infused
 		if n := queryLedgerCount(t, tx, "address=$1 AND action='infused' AND direction='credit' AND denom='ualpha.infused' AND block_height=1030", "structsvaloper1v"); n != 1 {
 			t.Errorf("row 3 (validator credit ualpha.infused) = %d want 1", n)
+		}
+		if n := queryLedgerCount(t, tx, "address=$1 AND counterparty='structs1d' AND action='infused' AND direction='credit' AND denom='ualpha' AND amount_p=1000 AND block_height=1030 AND event_index=19", bondedPool); n != 1 {
+			t.Errorf("bonded pool credit rows = %d want 1", n)
 		}
 	})
 }
@@ -388,12 +392,15 @@ func TestProcessBlock_CompleteUnbonding_ReturnsBaseDenom(t *testing.T) {
 			{Key: "delegator", Value: "structs1f"},
 			{Key: "amount", Value: "999ualpha"},
 		}}
-		if err := processAndFlush(ctx, tx, 1080, fixedTime(), []rpc.Event{ev}, nil); err != nil {
+		events := stakingMove(notBondedPool, "structs1f", "999ualpha", ev)
+		if err := processAndFlush(ctx, tx, 1080, fixedTime(), events, nil); err != nil {
 			t.Fatalf("process: %v", err)
 		}
-		// 3 rows total: 2 defusing debits + 1 base-denom credit
-		if n := queryLedgerCount(t, tx, "action='defusion_completed' AND block_height=1080"); n != 3 {
-			t.Errorf("defusion_completed rows = %d want 3", n)
+		if n := queryLedgerCount(t, tx, "action='defusion_completed' AND block_height=1080"); n != 4 {
+			t.Errorf("defusion_completed rows = %d want 4", n)
+		}
+		if n := queryLedgerCount(t, tx, "address=$1 AND counterparty='structs1f' AND direction='debit' AND denom='ualpha' AND amount_p=999 AND block_height=1080 AND event_index=19", notBondedPool); n != 1 {
+			t.Errorf("not bonded pool debit rows = %d want 1", n)
 		}
 		if n := queryLedgerCount(t, tx, "action='defusion_completed' AND direction='credit' AND denom='ualpha' AND block_height=1080"); n != 1 {
 			t.Errorf("base-denom credit rows = %d want 1", n)
@@ -414,15 +421,15 @@ func TestProcessBlock_CreateValidator_CrossEventSpender(t *testing.T) {
 			{Key: "validator", Value: "structsvaloper1new"},
 			{Key: "amount", Value: "5000ualpha"},
 		}}
-		spend := rpc.Event{Type: "coin_spent", Attributes: []rpc.Attribute{
-			{Key: "spender", Value: "structs1selfdelegate"},
-			{Key: "amount", Value: "5000ualpha"},
-		}}
-		if err := processAndFlush(ctx, tx, 1090, fixedTime(), nil, []rpc.TxResult{{Events: []rpc.Event{spend, cv}}}); err != nil {
+		events := stakingMove("structs1selfdelegate", notBondedPool, "5000ualpha", cv)
+		if err := processAndFlush(ctx, tx, 1090, fixedTime(), nil, []rpc.TxResult{{Events: events}}); err != nil {
 			t.Fatalf("process: %v", err)
 		}
-		if n := queryLedgerCount(t, tx, "action='infused' AND block_height=1090"); n != 3 {
-			t.Errorf("infused rows = %d want 3", n)
+		if n := queryLedgerCount(t, tx, "action='infused' AND block_height=1090"); n != 4 {
+			t.Errorf("infused rows = %d want 4", n)
+		}
+		if n := queryLedgerCount(t, tx, "address=$1 AND counterparty='structs1selfdelegate' AND direction='credit' AND denom='ualpha' AND amount_p=5000 AND block_height=1090 AND event_index=19", notBondedPool); n != 1 {
+			t.Errorf("not bonded pool credit rows = %d want 1", n)
 		}
 		// row 1: spender debit base denom
 		if n := queryLedgerCount(t, tx, "address=$1 AND direction='debit' AND denom='ualpha' AND block_height=1090 AND action='infused'", "structs1selfdelegate"); n != 1 {

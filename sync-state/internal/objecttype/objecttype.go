@@ -1,7 +1,7 @@
 // Package objecttype is the Go port of structs.GET_OBJECT_TYPE and
 // structs.GET_OBJECT_ID from references/structs-pg/deploy/table-stat.sql.
 //
-// The object_type enum has 12 stable entries, ordered by integer id 0..11.
+// The object_type enum has 13 entries, ordered by integer id 0..12.
 // Both lookups are stateless string manipulation, so doing them in Go saves
 // a DB round trip per stat row in the grid / struct_attribute handlers
 // (which can produce multiple stat rows per event).
@@ -31,10 +31,11 @@ const (
 	Fleet
 	Provider
 	Agreement
+	FleetDepot
 )
 
 // numKinds is the count of defined enum entries.
-const numKinds = 12
+const numKinds = 13
 
 var labels = [numKinds]string{
 	"guild",
@@ -49,6 +50,7 @@ var labels = [numKinds]string{
 	"fleet",
 	"provider",
 	"agreement",
+	"fleetDepot",
 }
 
 // Label returns the canonical enum label, identical to the PG
@@ -64,7 +66,7 @@ func (k Kind) Label() string {
 func (k Kind) String() string { return k.Label() }
 
 // FromID is the Go equivalent of structs.GET_OBJECT_TYPE(object_id INTEGER).
-// Returns (Kind, true) for valid ids 0..11, (0, false) otherwise.
+// Returns (Kind, true) for valid ids 0..12, (0, false) otherwise.
 func FromID(id int) (Kind, bool) {
 	if id < 0 || id >= numKinds {
 		return 0, false

@@ -12,6 +12,11 @@ func TestDirtySnapshotRestore(t *testing.T) {
 	snap := d.Snapshot()
 	d.Player("1-2")
 	d.Guild("0-7")
+	d.PlayerLabel("1-4")
+	d.GuildLabel("0-8")
+	d.Address("pool")
+	d.Depot("12-7")
+	d.StructsLoad("1-3")
 	d.Restore(snap)
 
 	if _, ok := d.Players["1-1"]; !ok {
@@ -20,8 +25,14 @@ func TestDirtySnapshotRestore(t *testing.T) {
 	if _, ok := d.Players["1-2"]; ok {
 		t.Fatal("post-snapshot player survived restore")
 	}
-	if len(d.Guilds) != 0 {
+	if len(d.LoadPlayers) != 0 {
+		t.Fatal("post-snapshot load survived restore")
+	}
+	if len(d.Guilds)+len(d.guildBanks)+len(d.guildMetrics)+len(d.guildLabels)+len(d.collateralAddresses)+len(d.playerLabels) != 0 {
 		t.Fatalf("post-snapshot guilds survived restore: %v", d.Guilds)
+	}
+	if ids := d.DepotIDs(); ids == nil || len(ids) != 0 {
+		t.Fatalf("restored depot scope must be empty and non-nil: %v", ids)
 	}
 }
 
@@ -46,6 +57,8 @@ func TestDirtyNilSafe(t *testing.T) {
 	d.Address("a")
 	d.Player("1-1")
 	d.Guild("0-1")
+	d.Depot("12-1")
+	d.StructsLoad("1-1")
 	d.Ledger([]buffers.LedgerRow{{Address: "a", Action: "minted", Denom: "uguild.0-1"}})
 	snap := d.Snapshot()
 	d.Restore(snap)
@@ -61,20 +74,29 @@ func TestDirtyMergeUnionsEverySet(t *testing.T) {
 	b := NewDirty()
 	b.Player("1-2")
 	b.Address("addr")
+	b.PlayerLabel("1-3")
+	b.GuildLabel("0-3")
+	b.GuildBank("0-2")
 	b.Reactor("3-1")
 	b.Provider("10-1")
 	b.Substation("4-1")
+	b.Depot("12-1")
+	b.Depot("12-1")
+	b.Depot("")
 	b.GridObject("1-2")
+	b.StructsLoad("1-3")
 	a.Merge(b)
 	a.Merge(nil)
 
 	for name, got := range map[string]int{
 		"players": len(a.Players), "guilds": len(a.Guilds), "addresses": len(a.Addresses),
+		"guildLabels": len(a.guildLabels), "guildBanks": len(a.guildBanks), "guildMetrics": len(a.guildMetrics),
+		"collateralAddresses": len(a.collateralAddresses), "playerLabels": len(a.playerLabels),
 		"reactors": len(a.Reactors), "providers": len(a.Providers),
-		"substations": len(a.Substations), "grid": len(a.GridObjects),
+		"substations": len(a.Substations), "grid": len(a.GridObjects), "depots": len(a.Depots), "loads": len(a.LoadPlayers),
 	} {
 		want := 1
-		if name == "players" {
+		if name == "players" || name == "guildBanks" || name == "guildMetrics" {
 			want = 2
 		}
 		if got != want {
@@ -106,10 +128,13 @@ func TestDirtyLedgerMarksAddressesAndGuildSupply(t *testing.T) {
 	if len(d.Addresses) != 2 {
 		t.Fatalf("addresses=%v", d.Addresses)
 	}
-	if _, ok := d.Guilds["0-9"]; !ok {
+	if len(d.Guilds) != 0 || len(d.collateralAddresses) != 1 {
+		t.Fatalf("unexpected treasury or collateral refresh: %+v", d)
+	}
+	if _, ok := d.guildBanks["0-9"]; !ok {
 		t.Fatal("minted guild denom did not dirty guild")
 	}
-	if _, ok := d.Guilds["0-8"]; ok {
+	if _, ok := d.guildBanks["0-8"]; ok {
 		t.Fatal("non-supply action dirtied guild")
 	}
 }

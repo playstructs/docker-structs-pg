@@ -32,7 +32,7 @@ type HandlerError struct {
 func WriteHandlerError(ctx context.Context, q Querier, e HandlerError) error {
 	var payload any
 	if len(e.Payload) > 0 {
-		payload = e.Payload
+		payload = mirrorJSON(e.Payload, false)
 	}
 	severity := e.Severity
 	if severity == "" {
@@ -42,7 +42,7 @@ func WriteHandlerError(ctx context.Context, q Querier, e HandlerError) error {
 		INSERT INTO sync_state.handler_error_log
 			(chain_id, height, tx_index, msg_index, event_index, composite_key, payload, error, stack, severity, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
-	`, e.ChainID, e.Height, e.TxIndex, e.MsgIndex, e.EventIndex, e.CompositeKey, payload, e.Error, e.Stack, severity)
+	`, e.ChainID, e.Height, e.TxIndex, e.MsgIndex, e.EventIndex, MirrorText(e.CompositeKey), payload, MirrorText(e.Error), MirrorText(e.Stack), severity)
 	return err
 }
 
@@ -140,8 +140,9 @@ func ListUnresolvedErrors(ctx context.Context, q Querier, chainID, compositeKey,
 			return nil, err
 		}
 		if len(payload) > 0 {
-			r.Payload = json.RawMessage(payload)
+			r.Payload = mirrorJSON(payload, true)
 		}
+		r.Error, r.CompositeKey = RestoreMirrorText(r.Error), RestoreMirrorText(r.CompositeKey)
 		out = append(out, r)
 	}
 	return out, rows.Err()

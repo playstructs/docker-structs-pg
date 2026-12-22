@@ -116,13 +116,9 @@ SELECT EXISTS (
 	return nil
 }
 
-// Expand resolves transitive read-model dependencies after all authoritative
-// handlers have run. It deliberately over-dirties rather than risk stale rows.
-//
-// Only players marked directly by handlers or owning a dirty address can have
-// different api_inventory rows; players reached through grid objects, guild
-// membership or guild-token holdings only need their leaderboard rows
-// recomputed. Expand records the former set for InventoryPlayerIDs.
+// Expand resolves dependencies against the final state of this block or
+// window. Only directly marked players and the current owners of changed
+// addresses need inventory. Labels and token valuations are read-model only.
 func Expand(ctx context.Context, tx pgx.Tx, d *Dirty) error {
 	if d == nil {
 		return nil
@@ -131,25 +127,13 @@ func Expand(ctx context.Context, tx pgx.Tx, d *Dirty) error {
 	if err := expandAddresses(ctx, tx, d); err != nil {
 		return err
 	}
-	for id := range d.GridObjects {
-		kind, _, _, err := objecttype.Parse(id)
-		if err != nil {
-			continue
-		}
-		switch kind {
-		case objecttype.Player:
-			d.Player(id)
-		case objecttype.Substation:
-			d.Substation(id)
-		}
+	for id := range d.playerLabels {
+		d.Player(id)
 	}
-	if err := expandPlayers(ctx, tx, d); err != nil {
+	if err := expandGrid(ctx, tx, d); err != nil {
 		return err
 	}
-	if err := expandGuildTokenHolders(ctx, tx, d); err != nil {
-		return err
-	}
-	return nil
+	return expandGuildTokenHolders(ctx, tx, d)
 }
 
 func expandAddresses(ctx context.Context, tx pgx.Tx, d *Dirty) error {
@@ -167,9 +151,9 @@ LEFT JOIN (
 ) ao ON ao.address = a.address
 LEFT JOIN structs.address_tag typ
   ON typ.address = a.address AND typ.label = 'Type'
- AND typ.entry = 'Bank Collateral Pool'
+ AND typ.entry = 'Bank Collateral Pool' AND a.address = ANY($2::varchar[])
 LEFT JOIN structs.address_tag gt
-  ON gt.address = a.address AND gt.label = 'GuildId' AND typ.address IS NOT NULL`, ids)
+  ON gt.address = a.address AND gt.label = 'GuildId' AND typ.address IS NOT NULL`, ids, keys(d.collateralAddresses))
 	if err != nil {
 		return fmt.Errorf("expand dirty addresses: %w", err)
 	}
@@ -181,53 +165,65 @@ LEFT JOIN structs.address_tag gt
 		}
 		if owner != nil && ownerType != nil {
 			if *ownerType == "guild" {
-				d.Guild(*owner)
+				d.GuildInventory(*owner)
 			} else {
 				d.Player(*owner)
 				add(d.inventoryPlayers, *owner)
 			}
 		}
 		if guild != nil {
-			d.Guild(*guild)
+			d.GuildBank(*guild)
 		}
 	}
 	return rows.Err()
 }
 
-func expandPlayers(ctx context.Context, tx pgx.Tx, d *Dirty) error {
-	if len(d.Players) == 0 && len(d.Guilds) == 0 && len(d.Substations) == 0 {
+// A player's capacity contributes to its guild and station. A shared
+// connection capacity contributes once to every linked guild. Neither
+// changes the other members' inventory or token valuation.
+func expandGrid(ctx context.Context, tx pgx.Tx, d *Dirty) error {
+	if len(d.GridObjects) == 0 {
 		return nil
 	}
+	var players, stations []string
+	for id := range d.GridObjects {
+		kind, _, _, err := objecttype.Parse(id)
+		if err != nil {
+			continue
+		}
+		switch kind {
+		case objecttype.Player:
+			players = append(players, id)
+		case objecttype.Substation:
+			stations = append(stations, id)
+			d.Substation(id)
+		}
+	}
 	rows, err := tx.Query(ctx, `
-SELECT id, guild_id, substation_id
+SELECT DISTINCT guild_id, CASE WHEN id=ANY($1::varchar[]) THEN substation_id END
 FROM structs.player
-WHERE id = ANY($1::varchar[])
-   OR guild_id = ANY($2::varchar[])
-   OR substation_id = ANY($3::varchar[])`,
-		d.PlayerIDs(), d.GuildIDs(), d.SubstationIDs())
+WHERE id=ANY($1::varchar[]) OR substation_id=ANY($2::varchar[])`, players, stations)
 	if err != nil {
-		return fmt.Errorf("expand dirty players: %w", err)
+		return fmt.Errorf("expand grid metrics: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
-		var guild, substation *string
-		if err := rows.Scan(&id, &guild, &substation); err != nil {
+		var guild, station *string
+		if err := rows.Scan(&guild, &station); err != nil {
 			return err
 		}
-		d.Player(id)
 		if guild != nil {
-			d.Guild(*guild)
+			d.GuildMetrics(*guild)
 		}
-		if substation != nil {
-			d.Substation(*substation)
+		if station != nil {
+			d.Substation(*station)
 		}
 	}
 	return rows.Err()
 }
 
 func expandGuildTokenHolders(ctx context.Context, tx pgx.Tx, d *Dirty) error {
-	if len(d.Guilds) == 0 {
+	if len(d.guildBanks) == 0 {
 		return nil
 	}
 	rows, err := tx.Query(ctx, `
@@ -236,7 +232,7 @@ FROM structs.api_inventory
 WHERE owner_type = 'player'
   AND denom = ANY(
     SELECT 'uguild.' || id FROM unnest($1::varchar[]) AS g(id)
-  )`, d.GuildIDs())
+  )`, keys(d.guildBanks))
 	if err != nil {
 		return fmt.Errorf("expand guild token holders: %w", err)
 	}
@@ -260,16 +256,27 @@ func Recompute(ctx context.Context, tx pgx.Tx, d *Dirty, height int64, sourceTim
 	return recompute(ctx, tx, d, height, sourceTime, inv, false)
 }
 
+// RefreshActivation replaces all legacy work rows. Inventory continues
+// from H-1 using the normal idempotent ledger deltas. BackfillInTx is for
+// already committed cursors, so it cannot be used while applying H.
+func RefreshActivation(ctx context.Context, tx pgx.Tx, d *Dirty, height int64, sourceTime any, deltas []buffers.LedgerDelta) error {
+	return recompute(ctx, tx, d, height, sourceTime, InventoryFromDeltas(deltas), true)
+}
+
 func recompute(ctx context.Context, tx pgx.Tx, d *Dirty, height int64, sourceTime any, inv InventoryPlan, fullWork bool) error {
 	next := timing.Phases(ctx)
 	defer next("")
-	next("projection.expand")
-	if err := Expand(ctx, tx, d); err != nil {
-		return err
+	// A complete backfill already selected every entity and rebuilt inventory.
+	// Ordinary drift repairs with inventorySkip still need expansion.
+	if !(fullWork && inv.mode == inventorySkip) {
+		next("projection.expand")
+		if err := Expand(ctx, tx, d); err != nil {
+			return err
+		}
 	}
 	refreshed := make([]string, 0, len(modelNames))
 	timing.Count(ctx, "projection_players", int64(len(d.Players)))
-	timing.Count(ctx, "projection_guilds", int64(len(d.Guilds)))
+	timing.Count(ctx, "projection_guilds", int64(len(d.guildMetrics)))
 	timing.Count(ctx, "projection_substations", int64(len(d.Substations)))
 	next("projection.inventory")
 	switch inv.mode {
@@ -380,9 +387,13 @@ FROM structs.api_inventory_address_expected($1::varchar[],TRUE)`, addresses); er
 // Include current owner addresses even when only an ownership/player event
 // dirtied the owner. A missing native snapshot must materialize as unknown.
 func inventoryAddresses(ctx context.Context, tx pgx.Tx, d *Dirty) ([]string, error) {
+	owners := d.InventoryOwnerIDs()
+	if len(d.Addresses) == 0 && len(owners) == 0 {
+		return nil, nil
+	}
 	rows, err := tx.Query(ctx, `SELECT address FROM unnest($1::varchar[]) a(address)
 UNION SELECT address FROM structs.asset_owner WHERE owner_id=ANY($2::varchar[])`,
-		d.AddressIDs(), d.InventoryOwnerIDs())
+		d.AddressIDs(), owners)
 	if err != nil {
 		return nil, err
 	}
@@ -498,11 +509,13 @@ WHERE structs.api_inventory.balance IS DISTINCT FROM EXCLUDED.balance`, owners)
 }
 
 func recomputeGuildBank(ctx context.Context, tx pgx.Tx, d *Dirty) error {
-	ids := d.GuildIDs()
+	ids := keys(d.guildBanks)
 	if len(ids) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM structs.api_guild_bank WHERE guild_id = ANY($1::varchar[])`, ids); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM structs.api_guild_bank b
+WHERE b.guild_id = ANY($1::varchar[])
+  AND (b.denom <> 'uguild.' || b.guild_id OR NOT EXISTS (SELECT FROM structs.guild g WHERE g.id=b.guild_id))`, ids); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `
@@ -522,7 +535,11 @@ SELECT g.id, 'uguild.' || g.id,
          WHERE l.action IN ('genesis', 'minted', 'burned') AND l.denom = 'uguild.' || g.id
        )
 FROM structs.guild g
-WHERE g.id = ANY($1::varchar[])`, ids)
+WHERE g.id = ANY($1::varchar[])
+ON CONFLICT (guild_id,denom) DO UPDATE
+SET collateral=EXCLUDED.collateral, supply=EXCLUDED.supply
+WHERE (structs.api_guild_bank.collateral, structs.api_guild_bank.supply)
+      IS DISTINCT FROM (EXCLUDED.collateral, EXCLUDED.supply)`, ids)
 	return err
 }
 
@@ -548,7 +565,7 @@ SELECT p.id, p.username, p.guild_id,
          WHEN COUNT(*) FILTER (
            WHERE i.denom IS NOT NULL AND (i.balance IS NULL
              OR (i.denom NOT IN ('ualpha','ualpha.infused','ualpha.defusing','ore')
-                 AND gb.ratio IS NULL))
+                 AND i.balance <> 0 AND gb.ratio IS NULL))
          ) > 0 THEN NULL
          ELSE COALESCE(SUM(CASE
            WHEN i.denom IN ('ualpha','ualpha.infused','ualpha.defusing') THEN i.balance
@@ -586,7 +603,7 @@ WITH player_metric AS (
          COALESCE(MAX(gr.val) FILTER (WHERE gr.attribute_type = 'load'), 0)
            + COALESCE(MAX(gr.val) FILTER (WHERE gr.attribute_type = 'structsLoad'), 0) AS load
   FROM structs.player p
-  LEFT JOIN structs.grid gr ON gr.object_id = p.id
+  LEFT JOIN view.grid gr ON gr.object_id = p.id
     AND gr.attribute_type IN ('capacity', 'load', 'structsLoad')
   %s
   GROUP BY p.id, p.guild_id, p.substation_id
@@ -603,18 +620,59 @@ substation_metric AS (
 )`
 
 func recomputeGuilds(ctx context.Context, tx pgx.Tx, d *Dirty) error {
-	ids := d.GuildIDs()
+	ids := keys(d.guildMetrics)
+	// Resolve load-only owners here, after balance, bank and holder expansion.
+	// Ordinary membership changes already include both old and new guilds.
+	if len(d.LoadPlayers) != 0 {
+		rows, err := tx.Query(ctx, `SELECT DISTINCT guild_id FROM structs.player
+			WHERE id=ANY($1::varchar[]) AND guild_id IS NOT NULL AND guild_id<>ALL($2::varchar[])`,
+			keys(d.LoadPlayers), ids)
+		if err != nil {
+			return fmt.Errorf("resolve player load guilds: %w", err)
+		}
+		ids, err = pgx.AppendRows(ids, rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+	}
+	// Keep a rename O(changed guilds), independent of members and holders.
+	// If the projection is missing, calculate its full metrics below.
+	if len(d.guildLabels) != 0 {
+		rows, err := tx.Query(ctx, `
+WITH labels AS (
+    SELECT g.id, gm.name, g.name AS onchain_name
+    FROM structs.guild g LEFT JOIN structs.guild_meta gm ON gm.id = g.id
+    WHERE g.id = ANY($1::varchar[]) AND g.id <> ALL($2::varchar[])
+), renamed AS (
+    UPDATE structs.api_leaderboard_guild a
+       SET name=l.name, onchain_name=l.onchain_name
+      FROM labels l WHERE a.guild_id=l.id
+       AND (a.name,a.onchain_name) IS DISTINCT FROM (l.name,l.onchain_name)
+)
+SELECT id FROM labels l
+WHERE NOT EXISTS (SELECT FROM structs.api_leaderboard_guild a WHERE a.guild_id=l.id)`,
+			keys(d.guildLabels), ids)
+		if err != nil {
+			return fmt.Errorf("refresh guild names: %w", err)
+		}
+		ids, err = pgx.AppendRows(ids, rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+	}
 	if len(ids) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM structs.api_leaderboard_guild WHERE guild_id = ANY($1::varchar[])`, ids); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM structs.api_leaderboard_guild a
+WHERE a.guild_id = ANY($1::varchar[])
+  AND NOT EXISTS (SELECT FROM structs.guild g WHERE g.id=a.guild_id)`, ids); err != nil {
 		return err
 	}
 	// An unnamed extended-protocol execution plans for this ID array on every
 	// call. A cached generic plan estimates nearly all players even for a small
 	// guild, scanning unrelated grid rows. Keep the mode local to this aggregate.
 	_, err := tx.Exec(ctx, guildMetricCTE+`
-INSERT INTO structs.api_leaderboard_guild(
+INSERT INTO structs.api_leaderboard_guild AS a (
   guild_id, name, onchain_name, player_count, collateral, supply,
   member_capacity, member_load, shared_connection_capacity
 )
@@ -633,7 +691,16 @@ LEFT JOIN structs.guild_meta gm ON gm.id = g.id
 LEFT JOIN player_metric pm ON pm.guild_id = g.id
 LEFT JOIN structs.api_guild_bank gb ON gb.guild_id = g.id AND gb.denom = 'uguild.' || g.id
 WHERE g.id = ANY($1::varchar[])
-GROUP BY g.id, gm.name, g.name, gb.collateral, gb.supply`, pgx.QueryExecModeExec, ids)
+GROUP BY g.id, gm.name, g.name, gb.collateral, gb.supply
+ON CONFLICT (guild_id) DO UPDATE
+SET name=EXCLUDED.name, onchain_name=EXCLUDED.onchain_name, player_count=EXCLUDED.player_count,
+    collateral=EXCLUDED.collateral, supply=EXCLUDED.supply, member_capacity=EXCLUDED.member_capacity,
+    member_load=EXCLUDED.member_load, shared_connection_capacity=EXCLUDED.shared_connection_capacity
+WHERE (a.name,a.onchain_name,a.player_count,a.collateral,a.supply,
+       a.member_capacity,a.member_load,a.shared_connection_capacity)
+      IS DISTINCT FROM
+      (EXCLUDED.name,EXCLUDED.onchain_name,EXCLUDED.player_count,EXCLUDED.collateral,EXCLUDED.supply,
+       EXCLUDED.member_capacity,EXCLUDED.member_load,EXCLUDED.shared_connection_capacity)`, pgx.QueryExecModeExec, ids)
 	return err
 }
 
@@ -661,16 +728,29 @@ func recomputeProviders(ctx context.Context, tx pgx.Tx, d *Dirty) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM structs.api_leaderboard_provider WHERE provider_id = ANY($1::varchar[])`, ids); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM structs.api_leaderboard_provider a
+WHERE a.provider_id = ANY($1::varchar[])
+  AND NOT EXISTS (SELECT FROM structs.provider p WHERE p.id=a.provider_id)`, ids); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `
-INSERT INTO structs.api_leaderboard_provider(provider_id, owner, rate_amount, rate_denom, agreement_count)
-SELECT p.id, p.owner, p.rate_amount, p.rate_denom, COUNT(a.id)
+INSERT INTO structs.api_leaderboard_provider AS current_provider (provider_id, owner, rate_amount, rate_denom, agreement_count,
+    rate_capacity, closing, reserve_set_aside)
+SELECT p.id, p.owner, p.rate_amount, p.rate_denom, COUNT(a.id),
+    p.rate_capacity, p.closing, p.reserve_set_aside
 FROM structs.provider p
 LEFT JOIN structs.agreement a ON a.provider_id = p.id
 WHERE p.id = ANY($1::varchar[])
-GROUP BY p.id, p.owner, p.rate_amount, p.rate_denom`, ids)
+GROUP BY p.id, p.owner, p.rate_amount, p.rate_denom, p.rate_capacity, p.closing, p.reserve_set_aside
+ON CONFLICT (provider_id) DO UPDATE
+SET owner=EXCLUDED.owner, rate_amount=EXCLUDED.rate_amount, rate_denom=EXCLUDED.rate_denom,
+    agreement_count=EXCLUDED.agreement_count, rate_capacity=EXCLUDED.rate_capacity,
+    closing=EXCLUDED.closing, reserve_set_aside=EXCLUDED.reserve_set_aside
+WHERE (current_provider.owner,current_provider.rate_amount,current_provider.rate_denom,
+       current_provider.agreement_count,current_provider.rate_capacity,current_provider.closing,current_provider.reserve_set_aside)
+      IS DISTINCT FROM
+      (EXCLUDED.owner,EXCLUDED.rate_amount,EXCLUDED.rate_denom,
+       EXCLUDED.agreement_count,EXCLUDED.rate_capacity,EXCLUDED.closing,EXCLUDED.reserve_set_aside)`, ids)
 	return err
 }
 
@@ -679,12 +759,14 @@ func recomputeSubstations(ctx context.Context, tx pgx.Tx, d *Dirty) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM structs.api_leaderboard_substation WHERE substation_id = ANY($1::varchar[])`, ids); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM structs.api_leaderboard_substation a
+WHERE a.substation_id = ANY($1::varchar[])
+  AND NOT EXISTS (SELECT FROM structs.substation s WHERE s.id=a.substation_id)`, ids); err != nil {
 		return err
 	}
 	// Group sizes are skewed; avoid retaining a generic plan across ID arrays.
 	_, err := tx.Exec(ctx, substationMetricCTE+`
-INSERT INTO structs.api_leaderboard_substation(
+INSERT INTO structs.api_leaderboard_substation AS a (
   substation_id, owner, load, member_capacity,
   shared_connection_capacity, player_count
 )
@@ -694,6 +776,12 @@ FROM structs.substation s
 JOIN substation_metric sm ON sm.id = s.id
 LEFT JOIN player_metric pm ON pm.substation_id = s.id
 WHERE s.id = ANY($1::varchar[])
-GROUP BY s.id, s.owner, sm.load, sm.connection_capacity`, pgx.QueryExecModeExec, ids)
+GROUP BY s.id, s.owner, sm.load, sm.connection_capacity
+ON CONFLICT (substation_id) DO UPDATE
+SET owner=EXCLUDED.owner, load=EXCLUDED.load, member_capacity=EXCLUDED.member_capacity,
+    shared_connection_capacity=EXCLUDED.shared_connection_capacity, player_count=EXCLUDED.player_count
+WHERE (a.owner,a.load,a.member_capacity,a.shared_connection_capacity,a.player_count)
+      IS DISTINCT FROM
+      (EXCLUDED.owner,EXCLUDED.load,EXCLUDED.member_capacity,EXCLUDED.shared_connection_capacity,EXCLUDED.player_count)`, pgx.QueryExecModeExec, ids)
 	return err
 }

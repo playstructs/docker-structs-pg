@@ -10,6 +10,7 @@ import (
 
 	"sync-state/internal/buffers"
 	"sync-state/internal/payload"
+	"sync-state/internal/protocol"
 )
 
 // alphaRefineHandler ports cache.handle_event_alpha_refine
@@ -60,6 +61,14 @@ func (alphaRefineHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockConte
 	}
 	if _, ok := amt.SetString(amtRaw, 10); !ok {
 		return fmt.Errorf("alpha_refine: amount %q is not a numeric for addr=%s", amtRaw, p.PrimaryAddress)
+	}
+	if bctx.V024Active() {
+		if creditAddress != protocol.VaultAddress(p.PlayerID) {
+			return fmt.Errorf("alpha_refine: vault does not match %s", p.PlayerID)
+		}
+		if err := bctx.observePayout(p.PlayerID, 2, amtRaw); err != nil {
+			return err
+		}
 	}
 	microAlpha := new(big.Int).Mul(amt, alphaRefineMicroFactor).String()
 	appendLedger(bctx,
