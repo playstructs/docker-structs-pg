@@ -141,8 +141,8 @@ func (s *Syncer) applyBlockInTx(ctx context.Context, tx pgx.Tx, bundle *BlockBun
 		}
 		result.PendingErrors = pendingErrs
 	}()
-	if !opts.SkipStatementTimeout && s.cfg.StatementTimeout > 0 {
-		ms := s.cfg.StatementTimeout.Milliseconds()
+	if timeout := s.cfg.blockStatementTimeout(bundle.ChainID, bundle.Height); !opts.SkipStatementTimeout && timeout > 0 {
+		ms := timeout.Milliseconds()
 		if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", ms)); err != nil {
 			return nil, fmt.Errorf("set statement_timeout h=%d: %w", bundle.Height, err)
 		}

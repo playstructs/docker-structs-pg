@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -11,6 +12,15 @@ import (
 	"sync-state/internal/protocol"
 	"sync-state/internal/rpc"
 )
+
+// Activation runs alone even during catch-up, but its census and copies
+// can be larger than a bulk window. Preserve an explicit zero timeout.
+func (cfg Config) blockStatementTimeout(chainID string, height int64) time.Duration {
+	if cfg.StatementTimeout > 0 && chainID == protocol.TestnetChainID && height == protocol.V024TestnetHeight {
+		return max(cfg.StatementTimeout, cfg.BulkStatementTimeout)
+	}
+	return cfg.StatementTimeout
+}
 
 // Never defer the first refresh or span the upgrade with one bulk transaction.
 func activationWindowEnd(chainID string, start, end int64) int64 {

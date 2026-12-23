@@ -46,6 +46,10 @@
 #   SYNC_STOP_HEIGHT          default 0 (follow tip forever)
 #   SYNC_BATCH_SIZE           default 200 (streaming fetch window)
 #   SYNC_STATE_BULK_WINDOW    default 500 (blocks per catch-up transaction)
+#   SYNC_STATE_STATEMENT_TIMEOUT       default 60s per streaming SQL statement
+#   SYNC_STATE_BULK_STATEMENT_TIMEOUT  default 5m per bulk SQL statement
+#   Testnet block 4796000 runs alone with the longer timeout. A streaming
+#   timeout of 0 leaves the PostgreSQL session setting unchanged, including H.
 #   SYNC_PARALLELISM          default 8
 #   SYNC_POLL_INTERVAL        default 3s   (private RPC); 30s recommended for public RPC
 #   SYNC_HTTP_TIMEOUT         default 30s
@@ -55,8 +59,8 @@
 #   SYNC_ONE_SHOT             default false (true => exit when caught up)
 #
 #   --- safety / ownership ---
-#   SYNC_STATE_MIRROR_RAW         default false (true => mirror raw rows to
-#                                    sync_state.raw_*; dev convenience, ~2x WAL)
+#   SYNC_STATE_MIRROR_RAW         binary default true, guild Compose default
+#                                    false (mirror raw rows to sync_state.raw_*)
 #   SYNC_STATE_STRICT_UNKNOWN     default false (true => unknown composite_keys
 #                                    are fatal; useful in CI)
 #   SYNC_STATE_SKIP_DOCTOR        default false (skip RPC + trigger probes;

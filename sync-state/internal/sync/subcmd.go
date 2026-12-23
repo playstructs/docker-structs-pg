@@ -776,9 +776,12 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 	}
 
 	if cfg.StatementTimeout > 0 {
-		fmt.Fprintf(stderr, "Per-statement timeout: %s (any single SQL stmt slower than this is cancelled and logged as a handler error).\n", cfg.StatementTimeout)
+		fmt.Fprintf(stderr, "Streaming statement timeout: %s.\n", cfg.StatementTimeout)
+		if chainID == protocol.TestnetChainID && start <= protocol.V024TestnetHeight {
+			fmt.Fprintf(stderr, "Activation statement timeout at height %d: %s.\n", protocol.V024TestnetHeight, cfg.blockStatementTimeout(chainID, protocol.V024TestnetHeight))
+		}
 	} else {
-		fmt.Fprintln(stderr, "Per-statement timeout: DISABLED (a hung query will stall ingest indefinitely).")
+		fmt.Fprintln(stderr, "Streaming statements use the PostgreSQL session timeout.")
 	}
 
 	if err := syncer.Run(ctx, start); err != nil {

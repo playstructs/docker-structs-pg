@@ -128,7 +128,7 @@ func checkMessages(encoded, action string, claims map[int]string, check func(int
 	if err != nil {
 		return err
 	}
-	body, err := singleWireField(raw, 1) // TxRaw.body_bytes
+	body, err := requiredWireField(raw, 1) // TxRaw.body_bytes
 	if err != nil {
 		return err
 	}
@@ -138,11 +138,11 @@ func checkMessages(encoded, action string, claims map[int]string, check func(int
 		if !wanted {
 			return nil
 		}
-		url, err := singleWireField(msg, 1)
+		url, err := requiredWireField(msg, 1)
 		if err != nil || string(url) != action {
 			return fmt.Errorf("unexpected message type at index %d", i)
 		}
-		value, err := singleWireField(msg, 2) // Any.value
+		value, err := requiredWireField(msg, 2) // Any.value
 		if err != nil {
 			return err
 		}
@@ -157,7 +157,7 @@ func checkMessages(encoded, action string, claims map[int]string, check func(int
 
 func decodeRecoveryIDs(encoded string, ids map[int]string) error {
 	return checkMessages(encoded, recoverAction, ids, func(i int, value []byte, _ string) error {
-		id, err := singleWireField(value, 2) // MsgProviderRecoverBalance.providerId
+		id, err := requiredWireField(value, 2) // MsgProviderRecoverBalance.providerId
 		if err != nil {
 			return err
 		}
@@ -166,12 +166,11 @@ func decodeRecoveryIDs(encoded string, ids map[int]string) error {
 	})
 }
 
-func singleWireField(buf []byte, field protowire.Number) ([]byte, error) {
+// The chain's generated decoders overwrite singular strings and bytes on
+// each occurrence. Require the final value and validate the entire message.
+func requiredWireField(buf []byte, field protowire.Number) ([]byte, error) {
 	var value []byte
-	err := walkWireField(buf, field, func(index int, b []byte) error {
-		if index != 0 {
-			return fmt.Errorf("duplicate protobuf field %d", field)
-		}
+	err := walkWireField(buf, field, func(_ int, b []byte) error {
 		value = b
 		return nil
 	})

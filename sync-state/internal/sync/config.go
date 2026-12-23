@@ -61,11 +61,8 @@ type Config struct {
 	// then captures diagnostics. Required failures roll back the complete
 	// block/window and leave its cursor unchanged.
 	//
-	// 0 = no timeout (legacy behaviour; a hung statement stalls the
-	// entire syncer indefinitely). Default 60s — large enough that
-	// no healthy block-write should ever hit it, small enough that an
-	// unhealthy one becomes a logged error within a minute instead of
-	// silently freezing ingestion.
+	// Default 60s. The standalone v0.24 activation uses the longer of
+	// this and BulkStatementTimeout. Zero leaves the session setting alone.
 	StatementTimeout time.Duration
 
 	// Behaviour
@@ -196,8 +193,8 @@ func LoadConfig(args []string) Config {
 	fs.DurationVar(&cfg.StatementTimeout, "statement-timeout", envOrDuration("SYNC_STATE_STATEMENT_TIMEOUT", 60*time.Second),
 		"Per-statement timeout applied to every per-block tx via SET LOCAL "+
 			"statement_timeout. Any single SQL statement that runs longer than this "+
-			"is cancelled by Postgres and the savepoint catches it as a handler "+
-			"error (no silent stall). 0 = disabled.")
+			"is cancelled by Postgres. v0.24 activation uses the longer of this and "+
+			"-bulk-statement-timeout. 0 leaves the session setting unchanged.")
 
 	fs.BoolVar(&cfg.MirrorRaw, "mirror-raw", envOrBool("SYNC_STATE_MIRROR_RAW", true),
 		"Mirror raw block/tx/event/attribute rows to sync_state.raw_*. "+

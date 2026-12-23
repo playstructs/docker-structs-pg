@@ -4,12 +4,58 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"sync-state/internal/ibc"
 	"sync-state/internal/protocol"
 	"sync-state/internal/rpc"
 )
+
+func TestVaultSendWireCompatibility(t *testing.T) {
+	const guild, depot = "0-4", "12-4"
+	// Keep the final endpoints when checking whether a receipt is required.
+	endpoints := append(recoveryWireField(2, []byte(depot)), recoveryWireField(2, []byte(guild))...)
+	endpoints = append(endpoints, recoveryWireField(3, []byte("1-4"))...)
+	if err := checkVaultSend(0, endpoints, ""); err != nil {
+		t.Fatalf("ordinary send: %v", err)
+	}
+	endpoints = append(endpoints, recoveryWireField(3, []byte(depot))...)
+	receipt, err := json.Marshal(depotEvent{
+		DepotID: depot, GuildID: guild, Direction: "fund",
+		PayerAddress: protocol.VaultAddress(guild), PayeeAddress: protocol.VaultAddress(depot),
+		Amount: "22uguild.0-4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		amounts []string
+		ok      bool
+	}{
+		{"decimal", []string{"22"}, true},
+		{"positive sign", []string{"+22"}, true},
+		{"hex", []string{"0x16"}, true},
+		{"octal", []string{"026"}, true},
+		{"repeated", []string{"1", "22"}, true},
+		{"different value", []string{"022"}, false},
+		{"absent", nil, false},
+		{"invalid", []string{"22.0"}, false},
+		{"overflow", []string{"0x1" + strings.Repeat("0", 64)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coin := recoveryWireField(1, []byte("uguild.0-4"))
+			for _, amount := range tc.amounts {
+				coin = append(coin, recoveryWireField(2, []byte(amount))...)
+			}
+			msg := append(endpoints, recoveryWireField(4, coin)...)
+			if err := checkVaultSend(0, msg, string(receipt)); (err == nil) != tc.ok {
+				t.Fatalf("expected success=%v, got %v", tc.ok, err)
+			}
+		})
+	}
+}
 
 func TestV024DepotTreasuryEndpoints(t *testing.T) {
 	const guild = "0-4"

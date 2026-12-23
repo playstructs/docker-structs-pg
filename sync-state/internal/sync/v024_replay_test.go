@@ -159,7 +159,12 @@ func TestV024Replay(t *testing.T) {
 	}
 	// Also exercise the activation fallback when the sweep has not run.
 	exec(`UPDATE structs.planet SET location_list_count=NULL,location_list_extra=NULL`)
-	cfg := Config{BulkEnabled: true, BulkWindow: 500, BulkLagThreshold: 50, BatchSize: 200, Parallelism: 8, MirrorRaw: true, BulkDeferProjections: true, OneShot: true, PollInterval: time.Second, StatementTimeout: 60 * time.Second, LCDURL: srv.URL, LCDPageLimit: 1000}
+	cfg := Config{
+		BulkEnabled: true, BulkWindow: 500, BulkLagThreshold: 50, BatchSize: 200, Parallelism: 8,
+		MirrorRaw: true, BulkDeferProjections: true, OneShot: true, PollInterval: time.Second,
+		StatementTimeout: time.Minute, BulkStatementTimeout: 5 * time.Minute,
+		LCDURL: srv.URL, LCDPageLimit: 1000,
+	}
 	client := rpc.NewClient([]string{srv.URL}, 10*time.Second, 0)
 	// Model an already committed deferred window whose COMMIT reply
 	// was lost. Even an in-memory position ahead of durable storage must

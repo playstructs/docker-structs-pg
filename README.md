@@ -21,9 +21,10 @@ cd docker-structs-pg
 docker build --build-arg STRUCTS_PG_REF="${STRUCTS_PG_REF:?set the schema commit SHA}" .
 ```
 
-Migration jobs follow `main` by default. Use `STRUCTS_PG_MIGRATION_MODE=pinned`
-to run the bundled revision and verify the deployed changes as described in
-the [release guide](sync-state/docs/v0.24.0.md).
+Publishing `structs-pg` to `main` can trigger live migrations within 120 seconds.
+Stage the schema on a release branch and coordinate the writer handoff before
+merging. The [release guide](sync-state/docs/v0.24.0.md) covers migration
+targets, pinned images and the guild Compose override.
 
 # How to Use this Image
 

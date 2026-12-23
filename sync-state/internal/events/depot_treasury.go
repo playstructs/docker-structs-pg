@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 
+	sdkmath "cosmossdk.io/math"
+
 	"sync-state/internal/payload"
 	"sync-state/internal/protocol"
 )
@@ -14,11 +16,11 @@ import (
 // against that message here. The bank matcher independently checks that one
 // transfer in the same message paid this exact set of coins.
 func checkVaultSend(index int, value []byte, raw string) error {
-	owner, err := singleWireField(value, 2)
+	owner, err := requiredWireField(value, 2)
 	if err != nil {
 		return err
 	}
-	recipient, err := singleWireField(value, 3)
+	recipient, err := requiredWireField(value, 3)
 	if err != nil {
 		return err
 	}
@@ -46,18 +48,22 @@ func checkVaultSend(index int, value []byte, raw string) error {
 	}
 	var amounts strings.Builder
 	err = walkWireField(value, 4, func(i int, coin []byte) error {
-		denom, err := singleWireField(coin, 1)
+		denom, err := requiredWireField(coin, 1)
 		if err != nil {
 			return err
 		}
-		amount, err := singleWireField(coin, 2)
-		if err != nil {
-			return err
+		// Coin.Unmarshal calls the SDK integer decoder on each occurrence.
+		// The keeper emits Coins.String() using the decoded decimal amounts.
+		var amount sdkmath.Int
+		if err := walkWireField(coin, 2, func(_ int, b []byte) error {
+			return amount.Unmarshal(b)
+		}); err != nil || amount.IsNil() || !amount.IsPositive() {
+			return fmt.Errorf("invalid treasury coin %d at message %d", i, index)
 		}
 		if i != 0 {
 			amounts.WriteByte(',')
 		}
-		amounts.Write(amount)
+		amounts.WriteString(amount.String())
 		amounts.Write(denom)
 		return nil
 	})

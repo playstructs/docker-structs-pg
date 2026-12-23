@@ -18,6 +18,38 @@ import (
 	"sync-state/internal/rpc"
 )
 
+func TestV024BlockStatementTimeout(t *testing.T) {
+	const h = protocol.V024TestnetHeight
+	const chain = protocol.TestnetChainID
+	withEnv(t, map[string]string{"SYNC_STATE_STATEMENT_TIMEOUT": "", "SYNC_STATE_BULK_STATEMENT_TIMEOUT": ""})
+	cfg := LoadConfig(nil)
+	for _, tc := range []struct {
+		chain  string
+		height int64
+		want   time.Duration
+	}{
+		{chain, h - 1, time.Minute}, {chain, h, 5 * time.Minute},
+		{chain, h + 1, time.Minute}, {"other", h, time.Minute},
+	} {
+		if got := cfg.blockStatementTimeout(tc.chain, tc.height); got != tc.want {
+			t.Errorf("%s at %d: got %s, want %s", tc.chain, tc.height, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		stream, bulk, want time.Duration
+	}{
+		{0, 5 * time.Minute, 0},
+		{time.Minute, 0, time.Minute},
+		{10 * time.Minute, 5 * time.Minute, 10 * time.Minute},
+		{time.Minute, 7 * time.Minute, 7 * time.Minute},
+	} {
+		cfg := Config{StatementTimeout: tc.stream, BulkStatementTimeout: tc.bulk}
+		if got := cfg.blockStatementTimeout(chain, h); got != tc.want {
+			t.Errorf("%+v got %s", tc, got)
+		}
+	}
+}
+
 func TestV024Windows(t *testing.T) {
 	const h = 4796000
 	const chain = "structstestnet-111"

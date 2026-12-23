@@ -65,11 +65,20 @@ func recoveryTestTx(ids ...string) string {
 }
 
 func TestV024RecoveryBody(t *testing.T) {
+	repeated := func(last string) string {
+		msg := append(recoveryWireField(2, []byte("10-1")), recoveryWireField(2, []byte(last))...)
+		wrapped := append(recoveryWireField(1, []byte(recoverAction)), recoveryWireField(2, msg)...)
+		return base64.StdEncoding.EncodeToString(recoveryWireField(1, recoveryWireField(1, wrapped)))
+	}
+	recovery := map[int]string{0: ""}
+	if err := decodeRecoveryIDs(repeated("10-2"), recovery); err != nil || recovery[0] != "10-2" {
+		t.Fatalf("wrong final recovery ID: %v err=%v", recovery, err)
+	}
 	ids := map[int]string{1: ""}
 	if err := decodeRecoveryIDs(recoveryTestTx("10-1", "10-2"), ids); err != nil || ids[1] != "10-2" {
 		t.Fatalf("ids=%v err=%v", ids, err)
 	}
-	for _, invalid := range []string{"?", "", "CgH/", recoveryTestTx(""), recoveryTestTx("10-1")[:8],
+	for _, invalid := range []string{"?", "", "CgH/", recoveryTestTx(""), repeated(""), recoveryTestTx("10-1")[:8],
 		base64.StdEncoding.EncodeToString([]byte{0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f}),
 		base64.StdEncoding.EncodeToString(recoveryWireField(1, recoveryWireField(1, recoveryWireField(1, []byte("other"))))),
 	} {
