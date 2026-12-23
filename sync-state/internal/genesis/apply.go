@@ -24,11 +24,9 @@ import (
 // time the import took (helpful when porting to chains with very large
 // genesis files).
 //
-// Replay semantics: the first thing inside the tx is a global
-// `DELETE FROM structs.ledger WHERE action='genesis'`. That matches the
-// shell script's behaviour and is safe because the genesis_log row is
-// the single source of truth for "is genesis loaded?" — if you want a
-// fresh import, calling Apply does the wipe+reapply atomically.
+// First import only appends to the ledger. Replacing an existing import
+// requires an operator with DELETE, and replaces the genesis rows and log
+// atomically under the projection lock.
 func Apply(ctx context.Context, pool *pgxpool.Pool, loaded *LoadedDocument) (*ApplyReport, error) {
 	if loaded == nil || loaded.Doc == nil {
 		return nil, fmt.Errorf("genesis: nil document passed to Apply")

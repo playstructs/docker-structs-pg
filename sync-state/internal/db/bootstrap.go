@@ -8,30 +8,40 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Bootstrap creates the sync_state schema, its bookkeeping tables, the
-// optional raw-mirror tables, and the column additions on structs.* that
-// downstream phases will populate. Every statement is idempotent so this can
-// run on every startup (including against a structs-pg that already has every
-// object).
-//
-// Schema introduced:
-//   - sync_state.sync_cursor          (one row per chain_id, the resume point)
-//   - sync_state.handler_error_log    (per-event handler failures)
-//   - sync_state.block_log            (per-block audit row, FK-free)
-//   - sync_state.verification_report  (verify subcommand output)
-//   - sync_state.infusion_event_position (infusion replay guard)
-//   - sync_state.raw_blocks           (optional raw mirror, same shape as cache.blocks)
-//   - sync_state.raw_tx_results       (optional raw mirror)
-//   - sync_state.raw_events           (optional raw mirror)
-//   - sync_state.raw_attributes       (optional raw mirror; high-churn)
-//
-// Soft column additions on existing structs.* tables:
-//   - structs.current_block: status TEXT, lag_blocks BIGINT, tip_height BIGINT
-//   - structs.planet_activity: block_height BIGINT
-//   - structs.stat_<x>: block_height BIGINT  (for each known stat table)
-//
-// All ALTERs are nullable + IF NOT EXISTS so existing SQL handlers continue
-// to work; sync-state populates the new columns.
+// CheckSyncStateSchema checks the bookkeeping tables supplied by Sqitch.
+// Even IF NOT EXISTS DDL can require CREATE privileges or table ownership.
+// Keep startup read-only for the indexer. CheckEconomySchema separately
+// validates event positions, including the infusion phase column.
+func CheckSyncStateSchema(ctx context.Context, q schemaQuerier) error {
+	var missing string
+	err := q.QueryRow(ctx, `
+		SELECT COALESCE(string_agg(name, ', ' ORDER BY name), '')
+		FROM (
+			SELECT name FROM unnest(ARRAY[
+				'sync_cursor', 'block_log', 'handler_error_log', 'verification_report',
+				'raw_blocks', 'raw_tx_results', 'raw_events', 'raw_attributes',
+				'unknown_event_log', 'genesis_log', 'infusion_event_position'
+			]) AS required(name)
+			WHERE to_regclass('sync_state.' || name) IS NULL
+			UNION ALL
+			SELECT 'handler_error_log.severity'
+			WHERE NOT EXISTS (
+				SELECT 1 FROM pg_attribute
+				WHERE attrelid = to_regclass('sync_state.handler_error_log')
+					AND attname = 'severity' AND NOT attisdropped
+			)
+		) AS missing`).Scan(&missing)
+	if err != nil {
+		return fmt.Errorf("check sync_state schema: %w", err)
+	}
+	if missing != "" {
+		return fmt.Errorf("sync_state missing %s; apply the structs-pg Sqitch migrations before starting the writer", missing)
+	}
+	return nil
+}
+
+// Bootstrap is the explicit administrative command for provisioning the
+// sync_state bookkeeping tables. Canonical structs.* tables belong to Sqitch.
 func Bootstrap(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, stmt := range bootstrapStatements {
 		if _, err := pool.Exec(ctx, stmt); err != nil {

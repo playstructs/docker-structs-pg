@@ -20,7 +20,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"sync-state/internal/buffers"
-	"sync-state/internal/db"
 	"sync-state/internal/readmodel"
 )
 
@@ -53,10 +52,8 @@ func inTx(t *testing.T, conn *pgx.Conn, body func(tx pgx.Tx)) {
 		t.Fatalf("begin: %v", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	// The DB may predate this binary's bootstrap; handlers read this table.
-	if _, err := tx.Exec(ctx, db.InfusionEventPositionDDL); err != nil {
-		t.Fatalf("infusion_event_position: %v", err)
-	}
+	// Use the migrated schema directly so the suite can exercise the
+	// same non-owner connection as the production writer.
 	body(tx)
 }
 

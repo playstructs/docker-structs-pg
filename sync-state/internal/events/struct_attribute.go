@@ -24,7 +24,8 @@ import (
 //   - objectIndex     (split_part 3) — numeric index for the struct.
 //   - subIndex        (split_part 4) — optional, defaults to 0.
 //
-// "" or numeric 0 → UPSERT val=0 (keep-zero), except attrType 1 (status):
+// "" or numeric 0 → UPSERT val=0 (keep-zero), except v0.24 paired defense
+// clears and attrType 1 (status):
 // a clear is ignored so corpses keep the destroyed bit for STRUCT_SWEEP_DELAY
 // (/api/struct/player/{id} uses COALESCE(sa_status.val, 0)). If the upsert
 // actually wrote (rowcount > 0):
@@ -122,6 +123,13 @@ func (structAttributeHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockC
 		}
 	}
 
+	// The keeper sends a pair-specific clear before clearing the reverse
+	// index. The unscoped zero cannot identify the former target. Ignore
+	// it so it neither recreates a deleted row nor erases a newer link.
+	if bctx.V024Active() && attrType == 5 && objTypeID == int(objecttype.Struct) && val == 0 {
+		return nil
+	}
+
 	// Status clear would make /api/struct/player/{id} report COALESCE(0)
 	// as alive/unbuilt during STRUCT_SWEEP_DELAY. Leave the last status.
 	if attrType == 1 && val == 0 {
@@ -170,17 +178,13 @@ func (structAttributeHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockC
 			BlockHeight: bctx.Height,
 		})
 		if val&structDestroyedBit != 0 {
-			if _, err := tx.Exec(ctx, structDestroyedUpdateSQL, rawObjectID, bctx.Height); err != nil {
+			tag, err := tx.Exec(ctx, structDestroyedUpdateSQL, rawObjectID, bctx.Height)
+			if err != nil {
 				return fmt.Errorf("struct_attribute destroy stamp id=%s: %w", rawObjectID, err)
 			}
-			// The chain does not emit EventStructDefenderClear when the
-			// *protected* struct dies, so orphaned defender rows would
-			// otherwise linger. Clean them up here, in the same tx as
-			// the destroy stamp. Gated by the outer upsert returning a row
-			// so a re-emitted identical status is a no-op.
-			if !bctx.V024Active() {
-				if err := clearDefendersOfDestroyedProtected(ctx, tx, bctx, rawObjectID, objIndex); err != nil {
-					return fmt.Errorf("struct_attribute destroy defender cleanup id=%s: %w", rawObjectID, err)
+			if tag.RowsAffected() > 0 {
+				if err := clearDestroyedDefenses(ctx, tx, bctx, rawObjectID); err != nil {
+					return err
 				}
 			}
 		}
@@ -273,6 +277,10 @@ func emitStructDefenseRemove(ctx context.Context, tx pgx.Tx, bctx BlockContext, 
 	if planetID == "" {
 		return nil
 	}
+	return bufferDefenseRemoval(ctx, tx, bctx, planetID, defenderStructID, protectedStructID)
+}
+
+func bufferDefenseRemoval(ctx context.Context, tx pgx.Tx, bctx BlockContext, planetID, defenderStructID, protectedStructID string) error {
 	return insertStructAttrActivity(ctx, tx, bctx, planetID, "struct_defense_remove", map[string]any{
 		"defender_struct_id":  defenderStructID,
 		"protected_struct_id": protectedStructID,

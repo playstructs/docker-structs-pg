@@ -24,10 +24,8 @@ type GenesisLogRow struct {
 }
 
 // ReadGenesisLog returns the row for chainID, or (nil, nil) when no row
-// exists yet (genesis not applied). Any other error is returned verbatim.
-// Tolerates the genesis_log table not existing yet for callers that run
-// before bootstrap (e.g. ingest's pre-bootstrap auto-load decision) —
-// returns (nil, nil) in that case too.
+// exists yet (genesis not applied). Verification can also run before
+// genesis_log exists. Ingest and init-genesis check the schema first.
 func ReadGenesisLog(ctx context.Context, q Querier, chainID string) (*GenesisLogRow, error) {
 	var (
 		row     GenesisLogRow
@@ -83,9 +81,9 @@ func WriteGenesisLog(ctx context.Context, tx pgx.Tx, row GenesisLogRow) error {
 	return err
 }
 
-// DeleteGenesisLedgerRows removes every structs.ledger row tagged
-// action='genesis'. Used by Apply for replay safety — re-running
-// init-genesis truncates the previous load before re-inserting.
+// DeleteGenesisLedgerRows removes the previous load before reapplying
+// genesis. Apply holds the projection writer lock across this check and
+// the replacement. A first import needs only SELECT and INSERT on ledger.
 //
 // structs.ledger now carries a nullable source-event identity; genesis
 // rows populate it (chain_id, tx_index=-1, msg_index=-1, event_index
@@ -93,6 +91,16 @@ func WriteGenesisLog(ctx context.Context, tx pgx.Tx, row GenesisLogRow) error {
 // still keyed on action='genesis' because that tag is the import's
 // idempotency unit.
 func DeleteGenesisLedgerRows(ctx context.Context, tx pgx.Tx) (int64, error) {
+	var existing, canDelete bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM structs.ledger WHERE action = 'genesis'),
+		       has_table_privilege('structs.ledger', 'DELETE')`).Scan(&existing, &canDelete)
+	if err != nil || !existing {
+		return 0, err
+	}
+	if !canDelete {
+		return 0, errors.New("existing genesis rows require an operator with DELETE on structs.ledger to reapply genesis")
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM structs.ledger WHERE action = 'genesis'`)
 	if err != nil {
 		return 0, err
@@ -100,10 +108,7 @@ func DeleteGenesisLedgerRows(ctx context.Context, tx pgx.Tx) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
-// isUndefinedTable returns true when err is the pg "table doesn't
-// exist" SQLSTATE (42P01). Used by ReadGenesisLog so the auto-load
-// decision in ingest works on a fresh DB where bootstrap hasn't created
-// the table yet (we want "no row" semantics, not a hard error).
+// isUndefinedTable identifies PostgreSQL's undefined_table SQLSTATE.
 func isUndefinedTable(err error) bool {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "42P01" {

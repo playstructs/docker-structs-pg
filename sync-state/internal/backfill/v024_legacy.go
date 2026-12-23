@@ -27,8 +27,7 @@ func PrepareV024Legacy(ctx context.Context, in PlanetAttributeInputs) (*V024Lega
 		return nil, fmt.Errorf("no v0.24 legacy snapshot for %s", in.ChainID)
 	}
 	var queues, defenses bool
-	// Old writers deleted both halves of a defense when its target died,
-	// so even an empty local assignment table can require restoration.
+	// Verify and repair live assignments even if the local table is empty.
 	if err := in.Pool.QueryRow(ctx, `
 		SELECT EXISTS(SELECT FROM structs.planet
 			WHERE location_list_count IS NULL OR location_list_extra IS NULL),
@@ -149,9 +148,15 @@ func (s *V024Legacy) Apply(ctx context.Context, tx pgx.Tx) error {
 	if bad != "" {
 		return fmt.Errorf("incomplete native defense coverage for %s", bad)
 	}
+	// The keeper can retain a pair after the target dies or is swept.
+	// Never reintroduce such a link or its protectedStructIndex at H.
 	// Stage only actual differences. Avoid touching updated_at on every
 	// registration or replaying historical activity into today's timeline.
 	_, err := tx.Exec(ctx, `
+		DELETE FROM chain_defense c
+		WHERE NOT EXISTS (SELECT FROM structs.struct t WHERE t.id=c.target AND NOT t.is_destroyed)
+		   OR NOT EXISTS (SELECT FROM structs.struct d WHERE d.id=c.defender AND NOT d.is_destroyed);
+
 		INSERT INTO structs.struct_defender (defending_struct_id, protected_struct_id, is_planetary)
 		SELECT c.defender,c.target,coalesce(t.location_type='planet',false)
 		FROM chain_defense c LEFT JOIN structs.struct t ON t.id=c.target

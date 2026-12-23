@@ -24,16 +24,9 @@ import (
 // touches these ids — we don't coordinate with it here because both
 // handlers are idempotent DELETEs/UPSERTs of distinct row sets.
 //
-// PLANET_ACTIVITY: EventStructDefenderClear is the chain-driven path that
-// clears a defender's protectedStructIndex attribute (the chain does not
-// also emit an EventStructAttribute delete). The destroy path of
-// structAttributeHandler also clears orphaned defender rows when the
-// *protected* struct dies — the chain is lazy about that side — via
-// clearDefendersOfDestroyedProtected. Both emit struct_defense_remove
-// through emitStructDefenseRemove for an identical detail shape.
-//
-// On the clear path we read the protectedStructIndex val before deleting
-// so we know which protected struct's planet to anchor the activity on.
+// The keeper may leave incoming registrations behind after a casualty.
+// clearDestroyedDefenses removes these from the gameplay projection. A
+// subsequent explicit clear only emits activity for a still-present link.
 type structDefenderClearHandler struct{}
 
 func (structDefenderClearHandler) CompositeKey() string {
@@ -48,15 +41,6 @@ DELETE FROM structs.struct_attribute WHERE id = '5-' || $1`
 
 const structDefenderClearPrevValSQL = `
 SELECT trunc(val)::text FROM structs.struct_attribute WHERE id = '5-' || $1`
-
-// destroyedProtectedDefenderSQL removes every defender relationship that
-// points at a just-destroyed protected struct. RETURNING gives us the
-// defender ids so we can drop the paired protectedStructIndex attributes
-// and emit one struct_defense_remove activity row per defender.
-const destroyedProtectedDefenderSQL = `
-DELETE FROM structs.struct_defender
- WHERE protected_struct_id = $1
-RETURNING defending_struct_id`
 
 func (structDefenderClearHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, raw json.RawMessage) error {
 	p, err := payload.Decode[payload.StructDefenderClear](raw)
@@ -117,45 +101,41 @@ func (structDefenderClearHandler) Handle(ctx context.Context, tx pgx.Tx, bctx Bl
 	return nil
 }
 
-// clearDefendersOfDestroyedProtected is the DB-side fix for the chain's
-// laziness about cleaning defender relationships when the *protected*
-// struct is destroyed. Called from the status-attribute destroy stamp
-// (bit 32). For each orphaned defender it:
-//  1. deletes the structs.struct_defender row (via the RETURNING query)
-//  2. deletes the paired structs.struct_attribute id='5-'+defenderID
-//  3. emits a struct_defense_remove planet_activity row
-//
-// The Query result set is fully drained and closed before any further
-// Exec/emit — pgx forbids concurrent statements on the same tx while a
-// Rows cursor is open.
-func clearDefendersOfDestroyedProtected(ctx context.Context, tx pgx.Tx, bctx BlockContext, protectedStructID string, protectedIndex int) error {
-	rows, err := tx.Query(ctx, destroyedProtectedDefenderSQL, protectedStructID)
+// clearDestroyedDefenses retires both sides of a casualty in the block
+// transaction. The chain can keep a registration after its target dies,
+// but it no longer represents a playable assignment. Remove only matching
+// attributes and anchor each removal on the protected hull's planet.
+// Both predicates on struct_defender are indexed. A single statement
+// covers any number of defenders, in deterministic activity order.
+func clearDestroyedDefenses(ctx context.Context, tx pgx.Tx, b BlockContext, id string) error {
+	rows, err := tx.Query(ctx, `WITH removed AS (
+        DELETE FROM structs.struct_defender
+        WHERE protected_struct_id=$1 OR defending_struct_id=$1
+        RETURNING defending_struct_id, protected_struct_id
+    ), attrs AS (
+        DELETE FROM structs.struct_attribute a USING removed r
+        WHERE a.id='5-' || r.defending_struct_id
+          AND '5-' || trunc(a.val)::text=r.protected_struct_id
+    )
+    SELECT r.defending_struct_id, r.protected_struct_id,
+           COALESCE(CASE WHEN s.location_type='fleet' THEN f.location_id ELSE s.location_id END, '')
+    FROM removed r JOIN structs.struct s ON s.id=r.protected_struct_id
+    LEFT JOIN structs.fleet f ON s.location_type='fleet' AND f.id=s.location_id
+    ORDER BY r.defending_struct_id`, id)
 	if err != nil {
-		return fmt.Errorf("delete defenders of protected=%s: %w", protectedStructID, err)
+		return fmt.Errorf("remove defenses for destroyed struct %s: %w", id, err)
 	}
-	var defenderIDs []string
+	defer rows.Close()
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return fmt.Errorf("scan defender of protected=%s: %w", protectedStructID, err)
+		var defender, protected, planet string
+		if err := rows.Scan(&defender, &protected, &planet); err != nil {
+			return err
 		}
-		defenderIDs = append(defenderIDs, id)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("iterate defenders of protected=%s: %w", protectedStructID, err)
-	}
-	rows.Close()
-
-	for _, defenderID := range defenderIDs {
-		if _, err := tx.Exec(ctx, structDefenderClearAttributeSQL, defenderID); err != nil {
-			return fmt.Errorf("delete protectedStructIndex attr for defender=%s: %w", defenderID, err)
-		}
-		if err := emitStructDefenseRemove(ctx, tx, bctx, uint64(protectedIndex), defenderID); err != nil {
-			return fmt.Errorf("defense_remove for defender=%s protected=%s: %w",
-				defenderID, protectedStructID, err)
+		if planet != "" {
+			if err := bufferDefenseRemoval(ctx, tx, b, planet, defender, protected); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
+	return rows.Err()
 }

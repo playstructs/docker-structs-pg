@@ -7,14 +7,14 @@
 # in-process Go handlers (replacing the legacy cache.* SQL triggers).
 #
 # At startup the tool runs:
-#   - bootstrap (idempotent: CREATE SCHEMA sync_state + tables + ALTERs)
+#   - read-only checks of the Sqitch-managed schema and writer grants
 #   - doctor    (RPC node compatibility, trigger-vs-flag matrix, writer lock)
 # then enters the ingest loop.
 #
 # Subcommands (default = ingest):
 #   sync-state                  -- tip-follow ingest
 #   sync-state ingest           -- explicit alias
-#   sync-state bootstrap        -- idempotent schema setup, then exit
+#   sync-state bootstrap        -- operator-only schema setup, then exit
 #   sync-state doctor           -- run all checks and exit
 #   sync-state list-handlers    -- print the registered event handlers
 #   sync-state verify           -- run data-quality checks, write a report

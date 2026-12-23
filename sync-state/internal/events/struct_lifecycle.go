@@ -139,18 +139,24 @@ func handleDestroyed(ctx context.Context, tx pgx.Tx, b BlockContext, raw json.Ra
 	}
 	// The status handler usually stamped this hull first. Verify owner and
 	// type even when the row already has its terminal state.
-	var found bool
+	var found, stamped bool
 	err = tx.QueryRow(ctx, `WITH matched AS (
 		SELECT id FROM structs.struct WHERE id=$1 AND owner=$3 AND type::numeric=$4
 	), stamp AS (
 		UPDATE structs.struct SET is_destroyed=TRUE,destroyed_block=COALESCE(destroyed_block,$2)
 		WHERE id IN (SELECT id FROM matched) AND (is_destroyed IS NOT TRUE OR destroyed_block IS NULL)
-	) SELECT EXISTS(SELECT FROM matched)`, p.StructID, b.Height, p.OwnerID, p.TypeID.PgValue()).Scan(&found)
+		RETURNING id
+	) SELECT EXISTS(SELECT FROM matched), EXISTS(SELECT FROM stamp)`, p.StructID, b.Height, p.OwnerID, p.TypeID.PgValue()).Scan(&found, &stamped)
 	if err != nil {
 		return err
 	}
 	if !found {
 		return fmt.Errorf("missing destroyed hull %s or ownership mismatch", p.StructID)
+	}
+	if stamped {
+		if err := clearDestroyedDefenses(ctx, tx, b, p.StructID); err != nil {
+			return err
+		}
 	}
 	b.Dirty.Player(p.OwnerID)
 	return nil

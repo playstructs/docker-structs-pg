@@ -260,7 +260,7 @@ func runReprocessErrors(ctx context.Context, cfg Config, stdout, stderr io.Write
 }
 
 // runInitGenesis is the `sync-state init-genesis` entry point: opens
-// the DB, ensures bootstrap is current, fetches the genesis JSON
+// the DB, checks the Sqitch schema, fetches the genesis JSON
 // (RPC by default, file via -genesis-file), and applies it. Refuses
 // to re-apply unless -force is set so a stray re-run doesn't blow away
 // post-genesis edits an operator made by hand (rare but possible during
@@ -299,8 +299,8 @@ func runInitGenesis(ctx context.Context, cfg Config, stderr io.Writer) int {
 	}
 	defer pool.Close()
 
-	if err := db.Bootstrap(ctx, pool.Pool); err != nil {
-		fmt.Fprintf(stderr, "init-genesis: bootstrap: %v\n", err)
+	if err := db.CheckSyncStateSchema(ctx, pool.Pool); err != nil {
+		fmt.Fprintf(stderr, "init-genesis: %v\n", err)
 		return 1
 	}
 
@@ -331,7 +331,7 @@ func runInitGenesis(ctx context.Context, cfg Config, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "init-genesis: already applied for chain=%s (applied_at=%s, total_rows=%d, sha256=%s).\n",
 			chainID, existing.AppliedAt.UTC().Format("2006-01-02T15:04:05Z"),
 			existing.TotalRows, existing.SHA256)
-		fmt.Fprintln(stderr, "  Pass -force to re-apply (DELETE FROM structs.ledger WHERE action='genesis' first).")
+		fmt.Fprintln(stderr, "  To replace existing genesis rows, run with -force as an operator with DELETE on structs.ledger.")
 		return 0
 	}
 
@@ -478,9 +478,8 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 	}
 	defer pool.Close()
 
-	// Bootstrap schema / column additions (idempotent).
-	if err := db.Bootstrap(ctx, pool.Pool); err != nil {
-		fmt.Fprintf(stderr, "bootstrap: %v\n", err)
+	if err := db.CheckSyncStateSchema(ctx, pool.Pool); err != nil {
+		fmt.Fprintf(stderr, "ingest: %v\n", err)
 		return 1
 	}
 
@@ -691,12 +690,9 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Planet attribute sweep disabled (-planet-attribute-sweep=false).")
 	}
 
-	// Stale defender reconciliation. Pure SQL — the chain never emits
-	// EventStructDefenderClear when the *protected* struct dies, so
-	// orphaned rows accumulate until the destroy-path cleanup landed.
-	// Going-forward cleanups happen in the status-attribute handler;
-	// this sweep clears the historical pile and is a no-op once clean.
-	if legacySweeps {
+	// Repair stale defenses left by older writers on either side of H.
+	// This uses indexed hull state only, never a newer LCD snapshot.
+	{
 		report, serr := backfill.SweepStaleDefenders(ctx, pool.Pool)
 		if serr != nil {
 			fmt.Fprintf(stderr, "WARN: stale defender sweep skipped: %v\n", serr)

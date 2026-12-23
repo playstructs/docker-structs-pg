@@ -212,8 +212,8 @@ type StaleDefenderReport struct {
 	Elapsed          time.Duration
 }
 
-// sweepStaleDefendersSQL deletes every struct_defender row whose
-// protected struct is already destroyed, then drops the paired
+// sweepStaleDefendersSQL deletes assignments when either endpoint
+// is destroyed or already swept, then drops the matching
 // protectedStructIndex attribute rows (id = '5-' || defending_struct_id,
 // matching structDefenderClearAttributeSQL). No planet_activity emits —
 // back-dating into the seq-ordered hypertable would risk verify's
@@ -221,15 +221,15 @@ type StaleDefenderReport struct {
 const sweepStaleDefendersSQL = `
 WITH stale AS (
     DELETE FROM structs.struct_defender d
-     USING structs.struct s
-     WHERE s.id = d.protected_struct_id
-       AND s.is_destroyed
-    RETURNING d.defending_struct_id
+     WHERE NOT EXISTS (SELECT FROM structs.struct s WHERE s.id=d.protected_struct_id AND NOT s.is_destroyed)
+        OR NOT EXISTS (SELECT FROM structs.struct s WHERE s.id=d.defending_struct_id AND NOT s.is_destroyed)
+    RETURNING d.defending_struct_id, d.protected_struct_id
 ),
 attrs AS (
-    DELETE FROM structs.struct_attribute
-     WHERE id IN (SELECT '5-' || defending_struct_id FROM stale)
-    RETURNING id
+    DELETE FROM structs.struct_attribute a USING stale d
+     WHERE a.id='5-' || d.defending_struct_id
+       AND '5-' || trunc(a.val)::text=d.protected_struct_id
+    RETURNING a.id
 )
 SELECT
     (SELECT count(*) FROM stale)::bigint AS defenders_removed,
@@ -386,7 +386,7 @@ func fetchAllPlayers(ctx context.Context, client *http.Client, lcdBase string, p
 	gateway := lcd.Client{BaseURL: lcdBase, HTTP: client}
 	err := gateway.Pages(ctx, "/structs/player", "Player", height, pageLimit, func(raw json.RawMessage) error {
 		p, err := payload.DecodeRequired[struct {
-			ID string `json:"id"`
+			ID        string         `json:"id"`
 			GuildRank payload.Uint64 `json:"guildRank"`
 		}](raw, "id", "guildRank")
 		if err != nil {

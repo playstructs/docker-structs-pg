@@ -145,8 +145,14 @@ func (deleteHandler) Handle(ctx context.Context, tx pgx.Tx, bctx BlockContext, r
 			_, err = recordHull(ctx, tx, bctx, id, "delete", nil, nil, detail)
 			return err
 		}
-		if _, err := tx.Exec(ctx, structDeleteTombstoneSQL, id, bctx.Height); err != nil {
+		tag, err := tx.Exec(ctx, structDeleteTombstoneSQL, id, bctx.Height)
+		if err != nil {
 			return fmt.Errorf("tombstone struct %s: %w", id, err)
+		}
+		if tag.RowsAffected() > 0 {
+			if err := clearDestroyedDefenses(ctx, tx, bctx, id); err != nil {
+				return err
+			}
 		}
 		keepPlayerObject = true
 	case objecttype.Fleet:

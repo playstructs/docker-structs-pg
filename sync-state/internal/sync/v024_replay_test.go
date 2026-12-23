@@ -19,6 +19,7 @@ import (
 	"sync-state/internal/db"
 	"sync-state/internal/events"
 	"sync-state/internal/protocol"
+	"sync-state/internal/readmodel"
 	"sync-state/internal/rpc"
 )
 
@@ -39,6 +40,17 @@ func TestV024Replay(t *testing.T) {
 	}
 	defer writer.Close()
 	pool := writer.Pool
+	// Use the normal startup gates before seeding the fixture. This also
+	// runs with a non-owner writer on a fully migrated database.
+	if err = db.CheckSyncStateSchema(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.CheckEconomySchema(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err = readmodel.ValidateSchema(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	if err = db.CheckV024Schema(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
