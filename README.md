@@ -11,14 +11,16 @@ In the distant future the species of the galaxy are embroiled in a race for Alph
 
 # How to Build
 
-Set `STRUCTS_PG_REF` to the full lowercase commit SHA of the published
-`structs-pg` revision paired with this writer. The build checks the fetched
-commit and the complete v0.24 Sqitch plan through `v024-reactor-readiness`.
+The Dockerfile pins the published `structs-pg` commit paired with this writer
+so Docker Hub can build it without extra arguments. The build checks the
+fetched commit and the complete v0.24 Sqitch plan through `v024-reactor-readiness`.
+To test another published schema, pass its full lowercase commit SHA with
+`--build-arg STRUCTS_PG_REF=<commit>`.
 
 ```sh
 git clone git@github.com:playstructs/docker-structs-pg.git
 cd docker-structs-pg
-docker build --build-arg STRUCTS_PG_REF="${STRUCTS_PG_REF:?set the schema commit SHA}" .
+docker build --platform linux/amd64 .
 ```
 
 Publishing `structs-pg` to `main` can trigger live migrations within 120 seconds.

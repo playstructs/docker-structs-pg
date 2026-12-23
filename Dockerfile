@@ -77,8 +77,8 @@ RUN rm -rf /var/lib/apt/lists/*
 RUN addgroup --system structs && \
     adduser --system --home /src/structs --shell /bin/bash --group structs
 
-# A build must identify the published schema revision paired with this writer.
-ARG STRUCTS_PG_REF
+# Docker Hub builds use the published schema paired with this writer.
+ARG STRUCTS_PG_REF=8d7ffad869bb5f13e689c60051c7e28e58284322
 ENV STRUCTS_PG_REF=${STRUCTS_PG_REF} \
     STRUCTS_PG_MIGRATION_MODE=main \
     STRUCTS_PG_MIGRATION_TARGET=latest
