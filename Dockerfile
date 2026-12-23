@@ -56,19 +56,20 @@ RUN wget --quiet -O - https://packagecloud.io/timescale/timescaledb/gpgkey | gpg
 
 
 RUN  sed -i "s/read enter//g" /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh
-RUN  cat /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh && \
-     /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh && \
-     apt-get -y install \
-            postgresql-18-cron \
-            timescaledb-2-postgresql-18 \
-            postgresql \
-            postgresql-contrib \
-            postgresql-client \
-            postgresql-server-dev-all \
-     	    sqitch \
-     	    libdbd-pg-perl \
-     	    libdbd-sqlite3-perl \
-     	    sqlite3
+# Keep the server, client and extensions on the same major as the volumes.
+# The unversioned PGDG packages follow the newest PostgreSQL release.
+ENV PG_MAJOR=18
+RUN /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh && \
+    apt-get -y install \
+        postgresql-${PG_MAJOR} \
+        postgresql-client-${PG_MAJOR} \
+        postgresql-${PG_MAJOR}-cron \
+        timescaledb-2-postgresql-${PG_MAJOR} \
+        timescaledb-tools \
+        sqitch \
+        libdbd-pg-perl \
+        libdbd-sqlite3-perl \
+        sqlite3
 
 
 RUN rm -rf /var/lib/apt/lists/*
@@ -114,26 +115,28 @@ RUN chmod +x /src/scripts/*.sh
 COPY --from=update-cache-builder /update-cache /usr/local/bin/update-cache
 COPY --from=sync-state-builder   /sync-state   /usr/local/bin/sync-state
 
-# Deploy Structs PG
-RUN sed -i "s/^#listen_addresses.*\=.*'localhost/listen_addresses = '\*/g" /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/postgresql.conf && \
-    sed -i "s/^#shared_preload_libraries.*/shared_preload_libraries = 'timescaledb,pg_cron,pg_stat_statements'/g" /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/postgresql.conf && \
-    echo "cron.database_name = 'structs'" >> /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/postgresql.conf && \
-    echo "cron.use_background_workers = on" >> /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/postgresql.conf && \
-    echo "max_worker_processes = 20" >> /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/postgresql.conf && \
-    mkdir -p /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/conf.d && \
-    sed -i "/^host.*all.*all.*127\.0\.0\.1\/32.*md5$/s/md5/trust/g" /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/pg_hba.conf && \
-    sed -i "/^host.*all.*all.*::1\/128.*md5$/s/md5/trust/g" /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/pg_hba.conf && \
-    #echo "host structs +players ::/0 md5" >> /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/pg_hba.conf && \
-    #echo "host structs +players 0.0.0.0/0 md5" >> /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/pg_hba.conf && \
-    /etc/init.d/postgresql start && \
-    su - postgres -c 'createuser -s structs && createdb -O structs structs' && \
-    su - postgres -c 'createuser -s structs_indexer' && \
-    su - postgres -c 'createuser -s structs_crawler' && \
-    su - postgres -c 'createuser -s structs_webapp' && \
-    timescaledb-tune --quiet --yes && \
-    sed -i "s/^#\?shared_preload_libraries.*/shared_preload_libraries = 'timescaledb,pg_cron,pg_stat_statements'/" /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/postgresql.conf && \
-    echo "track_functions = pl" >> /etc/postgresql/$(ls /etc/postgresql/ | sort -r |head -1)/main/postgresql.conf && \
-    /etc/init.d/postgresql stop
+# Bootstrap only the packaged cluster, even when PGDG has a newer default.
+RUN set -eu; \
+    conf="/etc/postgresql/$PG_MAJOR/main"; \
+    if [ ! -f "$conf/postgresql.conf" ]; then pg_createcluster --port 5432 "$PG_MAJOR" main; fi; \
+    test "$(cat "/var/lib/postgresql/$PG_MAJOR/main/PG_VERSION")" = "$PG_MAJOR"; \
+    sed -i "s/^#listen_addresses.*\=.*'localhost/listen_addresses = '\*/g" "$conf/postgresql.conf"; \
+    echo "shared_preload_libraries = 'timescaledb,pg_cron,pg_stat_statements'" >> "$conf/postgresql.conf"; \
+    echo "cron.database_name = 'structs'" >> "$conf/postgresql.conf"; \
+    echo "cron.use_background_workers = on" >> "$conf/postgresql.conf"; \
+    echo "max_worker_processes = 20" >> "$conf/postgresql.conf"; \
+    mkdir -p "$conf/conf.d"; \
+    sed -i "/^host.*all.*all.*127\.0\.0\.1\/32.*md5$/s/md5/trust/g" "$conf/pg_hba.conf"; \
+    sed -i "/^host.*all.*all.*::1\/128.*md5$/s/md5/trust/g" "$conf/pg_hba.conf"; \
+    pg_ctlcluster --skip-systemctl-redirect "$PG_MAJOR" main start; \
+    for role in structs structs_indexer structs_crawler structs_webapp; do \
+        runuser -u postgres -- createuser --cluster "$PG_MAJOR/main" -h /var/run/postgresql -U postgres -s "$role"; \
+    done; \
+    runuser -u postgres -- createdb --cluster "$PG_MAJOR/main" -h /var/run/postgresql -U postgres -O structs structs; \
+    pg_ctlcluster --skip-systemctl-redirect "$PG_MAJOR" main stop; \
+    timescaledb-tune --quiet --yes --pg-version="$PG_MAJOR" --conf-path="$conf/postgresql.conf"; \
+    sed -i "s/^#\?shared_preload_libraries.*/shared_preload_libraries = 'timescaledb,pg_cron,pg_stat_statements'/" "$conf/postgresql.conf"; \
+    echo "track_functions = pl" >> "$conf/postgresql.conf"
 
 # Expose ports
 EXPOSE 5432

@@ -11,6 +11,11 @@ In the distant future the species of the galaxy are embroiled in a race for Alph
 
 # How to Build
 
+The server, client, TimescaleDB and pg_cron target PostgreSQL 18. The image
+boots the `18/main` cluster for both initialization and normal startup.
+Preserve the matched [data and configuration volumes](docs/postgres-volumes.md)
+when replacing an existing PostgreSQL 18 container.
+
 The Dockerfile pins the published `structs-pg` commit paired with this writer
 so Docker Hub can build it without extra arguments. The build checks the
 fetched commit and the complete v0.24 Sqitch plan through `v024-reactor-readiness`.

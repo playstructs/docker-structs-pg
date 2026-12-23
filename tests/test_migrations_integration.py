@@ -67,6 +67,15 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError('Isolated database did not start')
+        # A newer PGDG default must not redirect startup away from the
+        # PostgreSQL 18 data, even if a second config directory is present.
+        run(['docker', 'exec', container, 'bash', '-ec',
+             'mkdir -p /etc/postgresql/19; source /src/scripts/postgres-common.sh; '
+             'test "$(pg_conf_dir)" = /etc/postgresql/18/main; '
+             'test "$(pg_data_dir)" = /var/lib/postgresql/18/main; postgres_is_running'])
+        assert sql("SELECT current_setting('server_version_num')::int / 10000;") == '18'
+        assert sql("SELECT count(*) FROM pg_available_extensions "
+                   "WHERE name IN ('timescaledb','pg_cron','pg_stat_statements');") == '3'
 
     try:
         start_database()

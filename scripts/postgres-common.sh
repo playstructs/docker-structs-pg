@@ -10,7 +10,8 @@ set -euo pipefail
 POSTGRES_DATADIR_LOCK_FILE="/var/lib/postgresql/structs-postmaster.flock"
 
 pg_version_dir() {
-  ls /etc/postgresql/ | sort -rn | head -1
+  # Use the same cluster as the image build, regardless of other config directories.
+  echo "${PG_MAJOR:-18}"
 }
 
 pg_conf_dir() {
