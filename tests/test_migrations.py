@@ -13,12 +13,17 @@ BOUNDARY = 'table-signer-tx-20261030-authority-contract'
 
 
 class BundledSchema(unittest.TestCase):
+    def test_docker_hub_build_has_default_schema_pin(self):
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        self.assertRegex(dockerfile, r'(?m)^ARG STRUCTS_PG_REF=[0-9a-f]{40}$')
+
     def test_build_requires_complete_plan_and_scripts(self):
         changes = ('v024-foundation', 'v024-provider', 'v024-depot', 'v024-work', 'v024-readiness',
                    'v024-depot-ledger', 'v024-depot-history', 'v024-signer-era', 'v024-signer-context',
                    'v024-signer-depot', 'v024-signer-markets', 'v024-signer-gates', 'v024-signer-registration',
                    'v024-indexing', 'v024-staking-ledger', 'v024-ledger-balances', 'v024-gameplay', 'v024-signer-recovery',
-                   'v024-grid-history', 'v024-validator-claims', 'v024-reactor-readiness')
+                   'v024-grid-history', 'v024-validator-claims', 'v024-reactor-readiness',
+                   'v024-device-consent', 'v024-webapp-reads', 'v024-indexer-activity', 'v024-indexer-runtime')
         with tempfile.TemporaryDirectory(prefix='structs-schema-') as temp:
             schema = Path(temp)
             plan = schema / 'sqitch.plan'
@@ -35,10 +40,8 @@ class BundledSchema(unittest.TestCase):
 
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
-            for change in ('v024-provider', 'v024-signer-registration', 'v024-indexing',
-                           'v024-staking-ledger', 'v024-ledger-balances', 'v024-gameplay', 'v024-signer-recovery',
-                           'v024-grid-history', 'v024-validator-claims', 'v024-reactor-readiness'):
-                plan.write_text(lines.replace(change, change + '-other'))
+            for change in changes:
+                plan.write_text(lines.replace(f'{change} ', f'{change}-other ', 1))
                 result = check()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(change, result.stderr)

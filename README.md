@@ -18,7 +18,7 @@ when replacing an existing PostgreSQL 18 container.
 
 The Dockerfile pins the published `structs-pg` commit paired with this writer
 so Docker Hub can build it without extra arguments. The build checks the
-fetched commit and the complete v0.24 Sqitch plan through `v024-reactor-readiness`.
+fetched commit and the complete v0.24 Sqitch plan through `v024-indexer-runtime`.
 To test another published schema, pass its full lowercase commit SHA with
 `--build-arg STRUCTS_PG_REF=<commit>`.
 

@@ -79,7 +79,7 @@ RUN addgroup --system structs && \
     adduser --system --home /src/structs --shell /bin/bash --group structs
 
 # Docker Hub builds use the published schema paired with this writer.
-ARG STRUCTS_PG_REF=8d7ffad869bb5f13e689c60051c7e28e58284322
+ARG STRUCTS_PG_REF=66496914afbae460e264f8f564bb185b23f05a2b
 ENV STRUCTS_PG_REF=${STRUCTS_PG_REF} \
     STRUCTS_PG_MIGRATION_MODE=main \
     STRUCTS_PG_MIGRATION_TARGET=latest
