@@ -35,12 +35,20 @@ targets, pinned images and the guild Compose override.
 
 # How to Use this Image
 
+The examples bind PostgreSQL to host loopback. Containers on the Compose
+network still connect to `structs-pg:5432`. Check your existing
+`DIRECT_POSTGRES_PORT` before recreating the server. A bare port retains
+Docker's default binding and can expose the database on every interface.
+Set `127.0.0.1:5432` for local access. If remote clients rely on an unset
+value, restrict authentication and network access first, then set an
+explicit private address and port. The stock image trusts some roles over TLS.
+
 ## Quickstart
 
 The following will run the latest Structs postgres database server.
 
 ```
-docker run -d --rm -p 5432:5432 --name=structs_pg structs/structs-pg:latest
+docker run -d --rm -p 127.0.0.1:5432:5432 --name=structs_pg structs/structs-pg:latest
 ```
 
 ## Interactive
@@ -48,7 +56,7 @@ docker run -d --rm -p 5432:5432 --name=structs_pg structs/structs-pg:latest
 A good way to run for development and for continual monitoring is to attach to the terminal:
 
 ```
-docker run -it --rm -p 5432:5432 --name=structs_pg structs/structs-pg:latest
+docker run -it --rm -p 127.0.0.1:5432:5432 --name=structs_pg structs/structs-pg:latest
 ```
 
 ## Persistent volume
@@ -56,7 +64,7 @@ docker run -it --rm -p 5432:5432 --name=structs_pg structs/structs-pg:latest
 This image provides a persistent volume for `/var/lib/postgresql` if desired. If you wish to maintain the volume after the container is destroyed don't tell Docker to remove it with `--rm`. You can also override it:
 
 ```
-docker run -d -p 5432:5432 -v /some/persistent/path:/var/lib/postgresql --name=structs_pg structs/structs-pg:latest
+docker run -d -p 127.0.0.1:5432:5432 -v /some/persistent/path:/var/lib/postgresql --name=structs_pg structs/structs-pg:latest
 ```
 
 Stacks that also mount `/etc/postgresql` (config volume) must treat **data and config volumes as a pair**—see [docs/postgres-volumes.md](docs/postgres-volumes.md).

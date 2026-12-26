@@ -26,6 +26,7 @@ func TestGuardReplay(t *testing.T) {
 		cursor      int64
 		blockLog    int64
 		otherCursor int64
+		earliest    int64
 		start       int64
 		allow       bool
 		wantStart   int64
@@ -33,8 +34,15 @@ func TestGuardReplay(t *testing.T) {
 		wantErr     string
 	}{
 		{name: "fresh database", start: 1, wantStart: 1},
+		{name: "new index on pruned primary", earliest: 900, wantStart: 900},
+		{name: "resume via archive fallback", earliest: 900, cursor: 500, blockLog: 500, wantStart: 501},
 		{name: "normal resume", cursor: 500, blockLog: 500, start: 501, wantStart: 501},
-		{name: "skip ahead", cursor: 500, blockLog: 500, start: 900, wantStart: 900},
+		{name: "checkpoint without earlier log", cursor: 500, start: 501, wantStart: 501},
+		{name: "non-genesis bootstrap", start: 900, wantStart: 900},
+		{name: "skip ahead", cursor: 500, blockLog: 500, start: 900, wantErr: "skip blocks [501..899]"},
+		{name: "replay cannot skip a block", cursor: 500, blockLog: 500, start: 502, allow: true, wantErr: "skip blocks [501..501]"},
+		{name: "lost cursor above log", blockLog: 500, start: 501, wantErr: "block_log reaches 500"},
+		{name: "other chain above cursor", otherCursor: 500, start: 501, wantErr: "second chain"},
 		{name: "start override below cursor resumes", cursor: 500, blockLog: 500, start: 1, wantStart: 501, wantNotice: true},
 		{name: "lost cursor refused", blockLog: 500, start: 1, wantErr: "block_log reaches 500"},
 		{name: "cursor behind block_log refused", cursor: 200, blockLog: 500, start: 201, wantErr: "block_log reaches 500"},
@@ -75,7 +83,11 @@ func TestGuardReplay(t *testing.T) {
 				      VALUES ($1, $2, 'hash', NOW(), 0, 0)`, chain, tc.blockLog)
 			}
 
-			start, notice, err := GuardReplay(ctx, tx, chain, tc.start, tc.allow)
+			candidate, err := ResolveStart(ctx, tx, chain, tc.start, tc.earliest)
+			if err != nil {
+				t.Fatalf("ResolveStart: %v", err)
+			}
+			start, notice, err := GuardReplay(ctx, tx, chain, candidate, tc.allow)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v; want containing %q", err, tc.wantErr)

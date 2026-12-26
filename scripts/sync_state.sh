@@ -36,8 +36,9 @@
 #   SYNC_STATE_DB_MAX_CONNS   default 4 (budget alongside update-cache + webapp)
 #
 #   --- ingest knobs ---
-#   SYNC_START_HEIGHT         default 0 (resume from sync_state.sync_cursor,
-#                              clamped to node's earliest_block_height).
+#   SYNC_START_HEIGHT         default 0 (resume after sync_state.sync_cursor,
+#                              or node's earliest height on a new index).
+#                              Cannot skip blocks after a saved cursor.
 #                              Ignored (with a warning) when at or below the
 #                              cursor unless SYNC_ALLOW_REPLAY=true.
 #   SYNC_ALLOW_REPLAY         default false (true => allow re-ingesting heights

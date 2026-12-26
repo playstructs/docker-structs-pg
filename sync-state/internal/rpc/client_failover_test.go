@@ -239,6 +239,23 @@ func TestClient_PrimaryHeightNotAvailable_FallsToSeed(t *testing.T) {
 	}
 }
 
+func TestClient_PrunedCursorFallsBackToArchive(t *testing.T) {
+	primary := newFakeNode(t, "structstestnet-111", 1000)
+	archive := newFakeNode(t, "structstestnet-111", 1000)
+	primary.setBlockHandler(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(Envelope{JSONRPC: "2.0", Error: &RPCError{
+			Code: -32603, Message: "Internal error", Data: "height 500 is not available, lowest height is 900",
+		}})
+	})
+	c := NewClient([]string{primary.URL(), archive.URL()}, 2*time.Second, 0)
+	if _, err := c.Block(context.Background(), 500); err != nil {
+		t.Fatalf("cursor hash lookup: %v", err)
+	}
+	if atomic.LoadInt64(&archive.blockHits) != 1 {
+		t.Fatal("expected the archive to serve the cursor block")
+	}
+}
+
 func TestClient_Status_SkipsCatchingUpPrimary(t *testing.T) {
 	primary := newFakeNode(t, "structstestnet-111", 100)
 	primary.setCatchUp(true)

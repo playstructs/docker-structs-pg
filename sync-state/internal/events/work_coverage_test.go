@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -118,6 +119,26 @@ func TestWorkCoverageOpenings(t *testing.T) {
 	}
 }
 
+func TestWorkOpeningMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		mismatch workOpeningMismatch
+		detail   string
+	}{
+		{workOpeningMismatch{height: 4796000, id: "5-434566", build: true, status: "missing", destroyed: "false",
+			start: "missing", expected: "none", actual: "3015016"},
+			"build status[1-5-434566]=missing is_destroyed=false blockStartBuild[2-5-434566]=missing expected_start=none opening_start=3015016"},
+		{workOpeningMismatch{height: 4796001, id: "2-9", status: "active", head: "9-12",
+			start: "4795900", expected: "4795900", actual: "missing"},
+			"raid planet_status=active queue_head=9-12 blockStartRaid[10-2-9]=4795900 expected_start=4795900 opening_start=missing"},
+	} {
+		got := tc.mismatch.Error()
+		if !strings.HasPrefix(got, "missing or inconsistent work opening on "+tc.mismatch.id+" at height ") ||
+			!strings.Contains(got, tc.detail) || !strings.Contains(got, "sync-state verify -write-report=false") {
+			t.Errorf("incomplete diagnostic: %s", got)
+		}
+	}
+}
+
 func TestV024WorkCoverage(t *testing.T) {
 	conn := connect(t)
 	inTx(t, conn, func(tx pgx.Tx) {
@@ -135,11 +156,20 @@ func TestV024WorkCoverage(t *testing.T) {
 			INSERT INTO structs.struct_attribute(id,object_id,attribute_type,val)
 			  VALUES ('1-5-999243','5-999243','status',1),('2-5-999243','5-999243','blockStartBuild',4795900);`)
 		w := NewWorkCoverage()
+		checkMismatch := func(height int64, want workOpeningMismatch) {
+			t.Helper()
+			want.height = height
+			err := w.Check(ctx, tx, height)
+			var got *workOpeningMismatch
+			if !errors.As(err, &got) || *got != want {
+				t.Fatalf("got %v, want %v", err, &want)
+			}
+		}
 		// Neither the replacement receipt nor entity arrived, so only the
 		// activation census can detect this pre-existing build.
-		if err := w.Check(ctx, tx, h); err == nil || !strings.Contains(err.Error(), "5-999243") {
-			t.Fatalf("missing activation opening: %v", err)
-		}
+		build := workOpeningMismatch{id: "5-999243", build: true, status: "1", destroyed: "false", head: "none",
+			start: "4795900", expected: "4795900", actual: "missing"}
+		checkMismatch(h, build)
 		exec(`INSERT INTO structs.work_opening(target_id,start_height,header)
 			  VALUES ('5-999243',4795900,decode(repeat('a1',32),'hex'))`)
 		if err := w.Check(ctx, tx, h); err != nil {
@@ -149,16 +179,33 @@ func TestV024WorkCoverage(t *testing.T) {
 			  VALUES ('2-999243','1-999243','active','{}','9-999243');
 			INSERT INTO structs.planet_attribute(id,object_id,attribute_type,val)
 			  VALUES ('10-2-999243','2-999243','blockStartRaid',4795999)`)
-		if err := w.Check(ctx, tx, h); err == nil || !strings.Contains(err.Error(), "2-999243") {
-			t.Fatalf("missing raid opening: %v", err)
-		}
+		raid := workOpeningMismatch{id: "2-999243", status: "active", head: "9-999243", destroyed: "unknown",
+			start: "4795999", expected: "4795999", actual: "missing"}
+		checkMismatch(h, raid)
 		w.targets["5-999243"] = struct{}{}
 		if err := w.Check(ctx, tx, h+1); err != nil {
 			t.Fatalf("incremental check included unrelated target: %v", err)
 		}
 		w.targets["2-999243"] = struct{}{}
-		if err := w.Check(ctx, tx, h+1); err == nil || !strings.Contains(err.Error(), "2-999243") {
-			t.Fatalf("missing touched target: %v", err)
-		}
+		checkMismatch(h+1, raid)
+
+		// A migration snapshot restored the struct and opening, but the
+		// original status and build start never reached the legacy index.
+		exec(`INSERT INTO structs.work_opening(target_id,start_height,header)
+			  VALUES ('2-999243',4795999,decode(repeat('a1',32),'hex'));
+			DELETE FROM structs.struct_attribute WHERE id IN ('1-5-999243','2-5-999243')`)
+		build.status, build.start, build.expected, build.actual = "missing", "missing", "none", "4795900"
+		checkMismatch(h, build)
+		exec(`INSERT INTO structs.struct_attribute(id,object_id,attribute_type,val)
+			  VALUES ('1-5-999243','5-999243','status',1)`)
+		build.status, build.expected = "1", "0"
+		checkMismatch(h+1, build)
+		exec(`INSERT INTO structs.struct_attribute(id,object_id,attribute_type,val)
+			  VALUES ('2-5-999243','5-999243','blockStartBuild',18446744073709551615)`)
+		build.start, build.expected = "18446744073709551615", "18446744073709551615"
+		checkMismatch(h+1, build)
+		exec(`UPDATE structs.struct_attribute SET val=0 WHERE id='2-5-999243'`)
+		build.start, build.expected = "0", "0"
+		checkMismatch(h+1, build)
 	})
 }

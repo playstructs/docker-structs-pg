@@ -69,11 +69,16 @@ class MigrationScripts(unittest.TestCase):
         self.git('-C', str(self.origin), 'config', 'user.name', 'Migration test')
         self.git('-C', str(self.origin), 'config', 'user.email', 'test@invalid')
         (self.origin / 'migration.sql').write_text('first\n')
+        (self.origin / 'sqitch.plan').write_text(BOUNDARY + ' 2026-10-30\n')
         self.git('-C', str(self.origin), 'add', '.')
         self.git('-C', str(self.origin), 'commit', '-m', 'first')
         self.first = self.git('-C', str(self.origin), 'rev-parse', 'HEAD')
         self.git('clone', str(self.origin), str(self.checkout))
         (self.origin / 'migration.sql').write_text('second\n')
+        with (self.origin / 'sqitch.plan').open('a') as plan:
+            plan.write('v024-work [v024-depot] 2026-12-21\n'
+                       'v024-indexing [v024-work] 2026-12-22\n'
+                       'v024-indexer-runtime [v024-indexing] 2026-12-23\n')
         self.git('-C', str(self.origin), 'commit', '-am', 'second')
         self.second = self.git('-C', str(self.origin), 'rev-parse', 'HEAD')
         (self.bin / 'sqitch').write_text(f'#!{sys.executable}\n' + '''import json, os, sys
@@ -83,6 +88,9 @@ sys.exit(int(os.environ.get('SQITCH_EXIT','0')))
 ''')
         (self.bin / 'psql').write_text(f'#!{sys.executable}\n' + '''import os, sys
 query = sys.stdin.read()
+if 'DO $preflight$' in query:
+    assert 'ON_ERROR_STOP=1' in sys.argv
+    sys.exit(int(os.environ.get('PREFLIGHT_EXIT', '0')))
 setting = 'REGISTRY_EMPTY' if 'migration_fresh_database' in query else 'REGISTRY_DEPLOYED'
 print(os.environ.get(setting,'f'))
 sys.exit(int(os.environ.get('PSQL_EXIT','0')))
@@ -187,6 +195,25 @@ sys.exit(int(os.environ.get('PSQL_EXIT','0')))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls()[0]['args'], ['verify', '--target',
                          'db:postgres://test@localhost/test', '--from', BOUNDARY, '--to', BOUNDARY])
+
+    def test_timescale_preflight_stops_pending_deploy_before_sqitch(self):
+        for target in ('v024-indexing', 'v024-indexer-runtime', 'latest'):
+            for script in ('database-migrate.sh', 'database-auto-migrate.sh'):
+                with self.subTest(target=target, script=script):
+                    result = self.run_script(script, STRUCTS_PG_REF=self.second,
+                                             STRUCTS_PG_MIGRATION_TARGET=target,
+                                             PREFLIGHT_EXIT='3', SQITCH_EXIT='7')
+                    self.assertEqual(result.returncode, 3, result.stderr)
+                    self.assertEqual(self.calls(), [])
+
+    def test_timescale_preflight_leaves_earlier_plans_holds_and_verification_alone(self):
+        for ref, target, deployed in ((self.first, 'latest', 'f'), (self.second, BOUNDARY, 'f'),
+                                      (self.second, 'v024-work', 'f'), (self.second, 'v024-indexing', 't')):
+            with self.subTest(ref=ref, target=target, deployed=deployed):
+                result = self.run_script(STRUCTS_PG_REF=ref, STRUCTS_PG_MIGRATION_TARGET=target,
+                                         REGISTRY_DEPLOYED=deployed, PREFLIGHT_EXIT='3')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls()[-1]['args'][0], 'verify' if deployed == 't' else 'deploy')
 
     def test_invalid_configuration_never_reaches_sqitch(self):
         for env in [{'STRUCTS_PG_REF': 'main'}, {'STRUCTS_PG_REF': ''},

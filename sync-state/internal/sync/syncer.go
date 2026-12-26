@@ -733,22 +733,18 @@ func (s *Syncer) waitForTipChange(ctx context.Context) bool {
 	}
 }
 
-// ResolveStart resolves the actual starting height: override > resume cursor
-// > earliest. Clamps to node's earliest if cursor would resume below it.
-func ResolveStart(ctx context.Context, pool *db.Pool, chainID string, override int64, earliest int64) (int64, error) {
+// ResolveStart uses the primary's earliest height only for a new index.
+// A fallback RPC may still serve the next block after a saved cursor.
+func ResolveStart(ctx context.Context, q db.Querier, chainID string, override int64, earliest int64) (int64, error) {
 	if override > 0 {
 		return override, nil
 	}
-	c, err := db.ReadCursor(ctx, pool.Pool, chainID)
+	c, err := db.ReadCursor(ctx, q, chainID)
 	if err != nil {
 		return 0, err
 	}
 	if c.LastHeight > 0 {
-		next := c.LastHeight + 1
-		if next < earliest {
-			return earliest, nil
-		}
-		return next, nil
+		return c.LastHeight + 1, nil
 	}
 	if earliest > 0 {
 		return earliest, nil
@@ -765,7 +761,8 @@ func ResolveStart(ctx context.Context, pool *db.Pool, chainID string, override i
 // A start override at or below the cursor is ignored in favour of resuming,
 // so a SYNC_START_HEIGHT left in the environment cannot replay on every
 // restart. A cursor that is missing or behind block_log, or a cursor for a
-// different chain_id, is refused: the real resume point is unknown.
+// different chain_id, is refused: the real resume point is unknown. A
+// populated index must never jump past its next unprocessed block.
 func GuardReplay(ctx context.Context, q db.Querier, chainID string, start int64, allowReplay bool) (int64, string, error) {
 	c, err := db.ReadCursor(ctx, q, chainID)
 	if err != nil {
@@ -789,23 +786,27 @@ func GuardReplay(ctx context.Context, q db.Querier, chainID string, start int64,
 	}
 
 	indexed := max(c.LastHeight, logged, otherHeight)
-	if start > indexed {
-		return start, "", nil
+	if c.LastHeight > 0 && start > c.LastHeight+1 {
+		return 0, "", fmt.Errorf("refusing to skip blocks [%d..%d] on %s: cursor at %d, proposed start %d. "+
+			"Check SYNC_START_HEIGHT and use an archive RPC serving height %d",
+			c.LastHeight+1, start-1, chainID, c.LastHeight, start, c.LastHeight+1)
 	}
-	if allowReplay {
+	if allowReplay && start <= indexed {
 		return start, fmt.Sprintf("WARN: SYNC_ALLOW_REPLAY is set: re-ingesting from height %d over state indexed up to %d.",
 			start, indexed), nil
 	}
 	switch {
 	case otherChain != "":
 		return 0, "", fmt.Errorf("sync_cursor holds chain_id=%s at height %d but the node reports chain_id=%s; "+
-			"refusing to index a second chain over existing state (set SYNC_ALLOW_REPLAY=true to override)",
+			"refusing to index a second chain over existing state. Check the RPC endpoint and database",
 			otherChain, otherHeight, chainID)
 	case logged > c.LastHeight:
-		return 0, "", fmt.Errorf("sync_cursor for %s is at height %d but block_log reaches %d; the cursor was lost "+
-			"or reset and resuming at %d would re-ingest indexed blocks. Restore the cursor to %d, or set "+
-			"SYNC_ALLOW_REPLAY=true against a database whose derived tables were cleared first",
-			chainID, c.LastHeight, logged, start, logged)
+		return 0, "", fmt.Errorf("sync_cursor for %s is at height %d but block_log reaches %d. "+
+			"Cannot determine a safe resume height. Verify the database and restore a consistent checkpoint",
+			chainID, c.LastHeight, logged)
+	}
+	if start > indexed {
+		return start, "", nil
 	}
 	return c.LastHeight + 1, fmt.Sprintf("WARN: start height %d is at or below sync_cursor height %d; ignoring it and "+
 		"resuming at %d. Unset SYNC_START_HEIGHT, or set SYNC_ALLOW_REPLAY=true to re-ingest indexed blocks.",

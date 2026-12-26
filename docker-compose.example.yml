@@ -39,7 +39,8 @@ services:
       - pgdata:/var/lib/postgresql/
       - pgetc:/etc/postgresql/
     ports:
-      - ${DIRECT_POSTGRES_PORT:-5432}:5432
+      # A bare port preserves the legacy binding on all host interfaces.
+      - "${DIRECT_POSTGRES_PORT:-127.0.0.1:5432}:5432"
     restart: on-failure
     stop_grace_period: 120s
     # Parallel hash joins allocate DSM in /dev/shm. Docker's 64 MB default

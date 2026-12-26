@@ -85,6 +85,28 @@ def main():
         original_index = sql(ledger_query)
         assert original_index
 
+        # Simulate a volume whose extension lacks the required overload.
+        # Only the disposable cluster is touched. Restore the function even
+        # when the probe fails so the normal upgrade path can use it.
+        signature = sql("""SELECT format('%I.alter_job(%s)', n.nspname, oidvectortypes(p.proargtypes))
+                           FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+                           JOIN pg_proc p ON p.pronamespace=n.oid
+                           WHERE e.extname='timescaledb' AND p.proname='alter_job'
+                             AND 'config_merge'=ANY(p.proargnames);""")
+        assert signature and '\n' not in signature
+        events = sql('SELECT count(*) FROM sqitch.events;')
+        hidden = signature.replace('.alter_job(', '.test_hidden_alter_job(')
+        sql(f'ALTER FUNCTION {signature} RENAME TO test_hidden_alter_job;')
+        try:
+            failed = execute('env', 'STRUCTS_PG_MIGRATION_TARGET=latest',
+                             '/src/scripts/database-migrate.sh', check=False)
+            assert failed.returncode != 0
+            assert 'v024-indexing requires' in failed.stderr and 'config_merge' in failed.stderr
+            assert 'ALTER EXTENSION timescaledb UPDATE' in failed.stderr
+            assert sql('SELECT count(*) FROM sqitch.events;') == events
+        finally:
+            sql(f'ALTER FUNCTION {hidden} RENAME TO alter_job;')
+
         # An existing database must still fail at the gate and revert the
         # entire new batch. A mocked Sqitch cannot establish this behavior.
         failed = execute('env', 'STRUCTS_PG_MIGRATION_TARGET=latest',

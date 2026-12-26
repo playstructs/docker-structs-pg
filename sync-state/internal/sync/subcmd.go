@@ -522,8 +522,8 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "WARN: could not read handler_error_log summary: %v\n", err)
 	}
 
-	// Doctor (always runs; SkipDoctor only skips the RPC + dropped-trigger
-	// probes, not the lock acquisition which already happened above).
+	// Startup diagnostics are optional. The writer lock, reorg check,
+	// resume guard and activation checks always apply.
 	if !cfg.SkipDoctor {
 		report, err := doctor.Run(ctx, doctor.Inputs{
 			RPC:                 client,
@@ -546,11 +546,11 @@ func runIngest(ctx context.Context, cfg Config, stderr io.Writer) int {
 	// Reorg detection on resume.
 	if err := CheckReorg(ctx, client, pool, chainID); err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
-		fmt.Fprintln(stderr, "refusing to continue: run `sync-state rewind --to=H` to truncate to a safe height")
+		fmt.Fprintf(stderr, "refusing to continue: verify the chain and archive RPC coverage at cursor height %d before resuming\n", cursor.LastHeight)
 		return 1
 	}
 
-	start, err := ResolveStart(ctx, pool, chainID, cfg.StartHeight, earliest)
+	start, err := ResolveStart(ctx, pool.Pool, chainID, cfg.StartHeight, earliest)
 	if err != nil {
 		fmt.Fprintf(stderr, "resolve start: %v\n", err)
 		return 1

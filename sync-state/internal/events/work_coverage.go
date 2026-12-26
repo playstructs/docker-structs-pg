@@ -257,6 +257,30 @@ func (b BlockContext) observeOpening(id, first string, typeID int64, o payload.W
 	return nil
 }
 
+// Capture the inputs before the failed block rolls back. A replacement opening
+// can exist only inside this transaction when the original build was missed.
+type workOpeningMismatch struct {
+	height                  int64
+	id                      string
+	build                   bool
+	expected, actual, start string
+	status, destroyed, head string
+}
+
+func (m *workOpeningMismatch) Error() string {
+	var detail string
+	if m.build {
+		detail = fmt.Sprintf("build status[1-%s]=%s is_destroyed=%s blockStartBuild[2-%s]=%s",
+			m.id, m.status, m.destroyed, m.id, m.start)
+	} else {
+		detail = fmt.Sprintf("raid planet_status=%s queue_head=%s blockStartRaid[10-%s]=%s",
+			m.status, m.head, m.id, m.start)
+	}
+	return fmt.Sprintf("missing or inconsistent work opening on %s at height %d (%s expected_start=%s opening_start=%s). "+
+		"Check sync_state.block_log for gaps with sync-state verify -write-report=false and compare archived events.",
+		m.id, m.height, detail, m.expected, m.actual)
+}
+
 // At activation the keeper replaces every pending build and live raid opening.
 // Cross-check independent status/start attributes even when both the receipt and
 // entity snapshot are missing. On later blocks restrict this check to the
@@ -273,7 +297,9 @@ func (w *WorkCoverage) Check(ctx context.Context, tx pgx.Tx, height int64) error
 		WITH expected AS (
 			SELECT u.id, CASE WHEN u.is_destroyed IS NOT TRUE
 				AND mod(div(a.val,2),2)=0 AND mod(div(a.val,32),2)=0
-				THEN COALESCE(b.val,0) END AS start_height
+				THEN COALESCE(b.val,0) END AS start_height,
+				true AS build, b.val AS raw_start, a.val AS build_status, u.is_destroyed,
+				NULL::varchar AS planet_status, NULL::varchar AS queue_head
 			FROM structs.struct u
 			LEFT JOIN structs.struct_attribute a ON a.id='1-'||u.id
 			LEFT JOIN structs.struct_attribute b ON b.id='2-'||u.id
@@ -281,33 +307,40 @@ func (w *WorkCoverage) Check(ctx context.Context, tx pgx.Tx, height int64) error
 	const raids = `
 			UNION ALL
 			SELECT p.id, CASE WHEN p.status='active' AND COALESCE(p.location_list_start,'')<>''
-				THEN NULLIF(b.val,0) END
+				THEN NULLIF(b.val,0) END,
+				false, b.val, NULL, NULL, p.status, p.location_list_start
 			FROM structs.planet p
 			LEFT JOIN structs.planet_attribute b ON b.id='10-'||p.id
 		`
+	// Render the original numeric values as text only for a mismatch. A
+	// missing start and an explicit zero have different diagnostic meanings.
 	const compare = `
 		)
-		SELECT e.id FROM expected e
+		SELECT e.id, e.build, COALESCE(e.start_height::text,'none'), COALESCE(o.start_height::text,'missing'),
+			COALESCE(e.raw_start::text,'missing'), COALESCE(e.build_status::text,e.planet_status,'missing'),
+			COALESCE(e.is_destroyed::text,'unknown'), COALESCE(NULLIF(e.queue_head,''),'none')
+		FROM expected e
 		LEFT JOIN structs.work_opening o ON o.target_id=e.id
 		WHERE e.start_height IS DISTINCT FROM o.start_height LIMIT 1`
 	const all = builds + raids + compare
 	const touched = builds + " WHERE u.id=ANY($1::varchar[])" + raids + " WHERE p.id=ANY($1::varchar[])" + compare
 
-	var id string
-	var err error
+	var row pgx.Row
 	switch {
 	case height == protocol.V024TestnetHeight:
-		err = tx.QueryRow(ctx, all).Scan(&id)
+		row = tx.QueryRow(ctx, all)
 	case len(w.targets) == 0:
 		return nil
 	default:
-		err = tx.QueryRow(ctx, touched, slices.Collect(maps.Keys(w.targets))).Scan(&id)
+		row = tx.QueryRow(ctx, touched, slices.Collect(maps.Keys(w.targets)))
 	}
+	m := workOpeningMismatch{height: height}
+	err := row.Scan(&m.id, &m.build, &m.expected, &m.actual, &m.start, &m.status, &m.destroyed, &m.head)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("check work openings at %d: %w", height, err)
 	}
-	return fmt.Errorf("missing or inconsistent work opening on %s at height %d", id, height)
+	return &m
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"sync-state/internal/db"
 	"sync-state/internal/rpc"
 )
 
@@ -287,6 +288,7 @@ func Run(ctx context.Context, in Inputs) (*Report, error) {
 	// the cache.* triggers used to handle. Any still-enabled cache-era
 	// trigger means we'd double-write on the next block.
 	if in.Pool != nil {
+		r.Checks = append(r.Checks, probeBlockLog(ctx, in.Pool, r.ChainID))
 		c := probeInfluence(ctx, in.Pool, r.ChainID)
 		r.Checks = append(r.Checks, c)
 		if c.Severity == FATAL {
@@ -345,11 +347,33 @@ func Run(ctx context.Context, in Inputs) (*Report, error) {
 	case r.Fatal:
 		r.Verdict = "FATAL: cannot start; see failed checks above"
 	case r.Earliest > 1:
-		r.Verdict = fmt.Sprintf("NON-ARCHIVE NODE. sync-state will clamp SYNC_START_HEIGHT to %d.", r.Earliest)
+		r.Verdict = fmt.Sprintf("NON-ARCHIVE NODE. Earliest height %d. A resume needs coverage from the next indexed block.", r.Earliest)
 	default:
 		r.Verdict = "ARCHIVE NODE, suitable for full backfill from height 1."
 	}
 	return r, nil
+}
+
+// Report existing damage without taking a previously running guild offline.
+// The full verifier fails on gaps. Replay and activation guards remain mandatory.
+func probeBlockLog(ctx context.Context, q db.Querier, chain string) Check {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	c := Check{Name: "block_log_coverage", Severity: OK}
+	log, err := db.ReadBlockLogCoverage(ctx, q, chain)
+	problem := log.Problem()
+	switch {
+	case err != nil:
+		c.Severity, c.Detail = WARN, fmt.Sprintf("coverage unknown: %v", err)
+	case problem != "":
+		c.Severity = WARN
+		c.Detail = problem + ". Run sync-state verify -write-report=false and investigate before upgrading. Do not replay over existing state."
+	case log.Rows == 0:
+		c.Detail = "no blocks ingested yet"
+	default:
+		c.Detail = fmt.Sprintf("contiguous recorded heights [%d..%d]", log.First, log.Last)
+	}
+	return c
 }
 
 // probeEndpoint runs the per-URL slice of probes: chain_id (via

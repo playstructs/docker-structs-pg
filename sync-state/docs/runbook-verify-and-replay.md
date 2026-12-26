@@ -4,9 +4,9 @@
 > [`runbook-ownership-flags.md`](runbook-ownership-flags.md) (what sync-state owns),
 > [`runbook-rpc-failover.md`](runbook-rpc-failover.md) (primary/seed RPC pool).
 
-These two subcommands together cover the day-2 operator loop:
-**look at the system** (`verify`) and **fix what's broken** (`reprocess-errors`).
-Both are idempotent and safe to run alongside an active ingest.
+Run `verify` alongside an active ingest. Stop the writer before running
+`reprocess-errors`, which requires the same writer lock. It only retries
+logged handler errors and cannot reconstruct missing blocks.
 
 ---
 
@@ -21,6 +21,9 @@ Runs a fixed set of data-quality checks against `sync_state.*`,
 ```shell
 # Default: run every check, write to verification_report, print text.
 sync-state verify
+
+# Inspect history alongside ingest without persisting the report.
+sync-state verify -write-report=false
 
 # Only check for unresolved handler errors (cheap; suitable for cron).
 sync-state verify -errors-only
@@ -42,7 +45,7 @@ sync-state verify -json
 | Check | What it tests | Notes |
 |-------|---------------|-------|
 | `cursor_vs_tip` | `sync_state.sync_cursor.last_height` vs live RPC tip. | INFO when the upstream node is catching_up (the lag is real but expected). |
-| `block_log_coverage` | `sync_state.block_log` is contiguous from min to max height. | A gap means a fetch failure was swallowed somewhere. |
+| `block_log_coverage` | Checks continuity for this chain from the first retained height through the cursor. | FAIL on gaps or a missing or inconsistent cursor on a populated index. Reports the missing count and first gap when known. |
 | `handler_errors_unresolved` | Unresolved rows in `sync_state.handler_error_log`. | FAIL when any `severity='error'`; INFO when only warns remain. |
 | `planet_activity_seq_corruption` | Duplicate `(planet_id, seq)` pairs + `planet_activity.seq > planet_activity_sequence.counter`. | Symptom of the historical `PLANET_ACTIVITY_FLEET_MOVE` SQL bug. New writes by sync-state are correct; the Phase B SQL repairs the historical rows. |
 | `block_height_nulls` | `block_height IS NULL` count across `planet_activity` and `stat_*`. | INFO (not FAIL) when nonzero — new writes populate the column; the Phase B SQL backfills historical rows from `sync_state.block_log`. |
@@ -51,6 +54,25 @@ sync-state verify -json
 | `genesis_loaded` | `sync_state.genesis_log` has a row for this chain. | FAIL when the cursor advanced past height 0 but no row is present (causes the false-alarm "negative balance" rows — staking debits with no matching genesis credits). Fix: `sync-state init-genesis`. See [`runbook-init-genesis.md`](runbook-init-genesis.md). |
 | `ordered_timeseries_monotonic` | `block_height` never decreases within ordered streams in `ledger`, `planet_activity`, `defusion`, and `stat_*`. | FAIL on any inversion — signals ingest reordered append-only rows. Useful after bulk catch-up. |
 | `ledger_balance_sanity` | Sum signed `amount_p` by address and denomination, excluding synthetic hull movements. Check `sync_state.staking_ledger_gaps`. | FAIL on a negative balance or a missing staking pool entry. |
+
+### If the block log has a gap
+
+The default startup doctor warns about historical gaps and reports unknown
+coverage if its 30-second query times out. Run the full verifier before
+upgrading. The `-errors-only` check skips history. In JSON, look for
+`missing_blocks`, `first_gap_start` and `first_gap_end`. A checkpoint can
+begin above height 1, so this check makes no claim about earlier history.
+
+Preserve the database and compare the affected range with an archive RPC.
+If ingest missed blocks, restore a verified checkpoint from **before the
+first gap** and index forward in order. If none exists, rebuild on separate
+empty volumes from genesis. Avoid editing the log, advancing the cursor or
+replaying over live tables. A matching row count alone cannot prove that
+derived state is correct.
+
+Once a cursor exists, normal resume requests the next block, even when the
+primary is pruned and a fallback must serve it. An explicit start that skips
+any intervening block is refused even with `SYNC_ALLOW_REPLAY=true`.
 
 ### Knobs
 
@@ -154,11 +176,10 @@ Summary: 1 resolved, 1 skipped, 1 failed
 - Successful rows are marked resolved **after** the per-block commit,
   so we never end up with a "resolved" row whose writes were rolled
   back.
-- The writer advisory lock is acquired, so an ingester running against
-  the same chain will block until reprocess-errors exits. Run during a
-  quiet window if you have a slow chain to walk.
-- `-dry-run` is safe to run any time — it commits nothing and never
-  touches `resolved_at`.
+- Ingest and reprocessing both require the chain's writer lock. A second
+  writer exits if the lock is held.
+- `-dry-run` also needs the lock. It commits nothing and leaves
+  `resolved_at` unchanged.
 
 ---
 

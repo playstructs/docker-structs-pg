@@ -42,7 +42,7 @@ type Config struct {
 	DBMaxConns  int
 
 	// Ingest knobs
-	StartHeight        int64 // 0 = resume from sync_cursor; clamped to node's earliest
+	StartHeight        int64 // 0 = resume after sync_cursor, or use the node's earliest on a new index
 	AllowReplay        bool  // permit ingesting heights at or below what the DB already indexed
 	StopHeight         int64 // 0 = follow tip forever
 	BatchSize          int
@@ -165,7 +165,7 @@ func LoadConfig(args []string) Config {
 		"Max pgxpool connections (default 4; budget alongside update-cache + webapp)")
 
 	fs.Int64Var(&cfg.StartHeight, "start", envOrInt64("SYNC_START_HEIGHT", 0),
-		"Start height (0 = resume from sync_state.sync_cursor or node's earliest)")
+		"Start height (0 = resume or use node's earliest on a new index). Cannot skip past the next block after a saved cursor.")
 	fs.BoolVar(&cfg.AllowReplay, "allow-replay", envOrBool("SYNC_ALLOW_REPLAY", false),
 		"ingest: allow starting at or below heights this database has already indexed. "+
 			"Replaying over existing state duplicates ledger rows that predate source-event "+

@@ -313,10 +313,8 @@ func (c *Client) getFromEndpoint(ctx context.Context, ep *endpoint, path string,
 	return fmt.Errorf("after %d retries: %w", c.maxRetries, lastErr)
 }
 
-// isHeightNotAvailable recognises CometBFT's response when a caller asks
-// for a block the node hasn't committed yet. Both the structured code
-// and the message text are checked because the message wording is the
-// stable bit across versions.
+// A different endpoint may have blocks the first node pruned or has yet
+// to commit. CometBFT can put the relevant message in the error data.
 func isHeightNotAvailable(e *RPCError) bool {
 	msg := strings.ToLower(e.Message + " " + e.Data)
 	switch {
@@ -328,6 +326,7 @@ func isHeightNotAvailable(e *RPCError) bool {
 		strings.Contains(msg, "failed to load block"),
 		strings.Contains(msg, "no block with that hash"),
 		strings.Contains(msg, "block not found"),
+		strings.Contains(msg, "is not available, lowest height is"),
 		strings.Contains(msg, "height is not available"):
 		return true
 	}

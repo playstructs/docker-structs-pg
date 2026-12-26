@@ -49,6 +49,53 @@ structs_migration_checkout() {
   echo "Migration source: mode=${mode} commit=$(git rev-parse HEAD)"
 }
 
+structs_preflight_v024_indexing() {
+  # Respect migration holds and older schema pins. Only the selected plan
+  # determines whether this deploy can reach v024-indexing.
+  local included
+  included=$(awk -v target="$1" '
+    $1 == "v024-indexing" { indexing = NR }
+    $1 == target { boundary = NR }
+    END { if (indexing && (target == "latest" || indexing <= boundary)) print "yes" }
+  ' sqitch.plan) || return
+  [[ "${included}" == "yes" ]] || return 0
+
+  # Resolve the exact named argument in the installed extension's schema
+  # without executing alter_job or assuming a minimum package version.
+  psql "${SQITCH_PG_CONNECTION}" -XqAt -v ON_ERROR_STOP=1 <<'SQL'
+DO $preflight$
+DECLARE
+    initialized boolean := false;
+    extension_schema name;
+    installed text;
+BEGIN
+    IF to_regclass('sqitch.changes') IS NOT NULL THEN
+        IF EXISTS (SELECT FROM sqitch.changes WHERE project='structs-pg' AND change='v024-indexing') THEN
+            RETURN;
+        END IF;
+        initialized := EXISTS (SELECT FROM sqitch.changes WHERE project='structs-pg' AND change='schema-structs');
+    END IF;
+    SELECT n.nspname, e.extversion INTO extension_schema, installed
+    FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+    WHERE e.extname='timescaledb';
+    IF NOT FOUND THEN
+        -- Fresh installs create the extension in schema-structs.
+        IF initialized THEN
+            RAISE EXCEPTION 'v024-indexing requires TimescaleDB. Check the missing extension in database %.', current_database();
+        END IF;
+        RETURN;
+    END IF;
+    EXECUTE format('PREPARE structs_v024_alter_job(integer, jsonb) AS SELECT %I.alter_job($1, config_merge => $2)', extension_schema);
+    DEALLOCATE structs_v024_alter_job;
+EXCEPTION WHEN undefined_function OR ambiguous_function THEN
+    RAISE EXCEPTION 'v024-indexing requires %.alter_job(integer, config_merge => jsonb). Database % has TimescaleDB %.',
+        extension_schema, current_database(), installed
+        USING HINT = 'Back up the database and verify the supported upgrade path. Have the database owner run ALTER EXTENSION timescaledb UPDATE in a fresh session, then retry the migrator. Updating the image alone does not update the extension.';
+END
+$preflight$;
+SQL
+}
+
 structs_migrate() {
   local target="${STRUCTS_PG_MIGRATION_TARGET:-latest}"
   local ledger="${STRUCTS_LEDGER_WRITER_CONTRACT:-}"
@@ -128,6 +175,7 @@ SQL
       *) echo "Unexpected Sqitch registry state" >&2; return 1 ;;
     esac
   fi
+  structs_preflight_v024_indexing "${target}" || return
   echo "Deploying Sqitch target: ${target}"
   PGOPTIONS="${options}" sqitch "${args[@]}"
 }

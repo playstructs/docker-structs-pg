@@ -61,44 +61,38 @@ func checkCursorVsTip(ctx context.Context, in Inputs) CheckResult {
 	return r
 }
 
-// checkBlockLogCoverage scans sync_state.block_log for gaps in [min..max].
-// A gap is one or more missing heights between two recorded blocks — usually
-// a sign that a fetch failure caused a window to be skipped, or that an
-// operator rewound the cursor without truncating block_log. PASS = no gaps.
+// Keep the same range and cursor snapshot as the startup diagnostic.
 func checkBlockLogCoverage(ctx context.Context, in Inputs) CheckResult {
 	r := CheckResult{}
-	var minH, maxH, total int64
-	err := in.Pool.QueryRow(ctx, `
-		SELECT COALESCE(MIN(height), 0), COALESCE(MAX(height), 0), COUNT(*)
-		  FROM sync_state.block_log
-		 WHERE chain_id = $1
-	`, in.ChainID).Scan(&minH, &maxH, &total)
+	log, err := db.ReadBlockLogCoverage(ctx, in.Pool, in.ChainID)
 	if err != nil {
 		r.Status = StatusFail
-		r.Detail = fmt.Sprintf("scan block_log: %v", err)
+		r.Detail = err.Error()
 		return r
 	}
-	if total == 0 {
+	if log.Rows == 0 && log.Cursor == 0 {
 		r.Status = StatusInfo
 		r.Detail = "block_log empty (no blocks ingested yet)"
 		r.Counts = map[string]any{"rows": int64(0)}
 		return r
 	}
-	expected := maxH - minH + 1
-	gap := expected - total
 	r.Counts = map[string]any{
-		"min_height":     minH,
-		"max_height":     maxH,
-		"rows":           total,
-		"missing_blocks": gap,
+		"min_height":     log.First,
+		"max_height":     log.Last,
+		"rows":           log.Rows,
+		"cursor_height":  log.Cursor,
+		"missing_blocks": log.Missing,
 	}
-	r.Height = &maxH
-	if gap > 0 {
+	r.Height = &log.Last
+	if problem := log.Problem(); problem != "" {
 		r.Status = StatusFail
-		r.Detail = fmt.Sprintf("%d missing block_log rows in [%d..%d]", gap, minH, maxH)
+		r.Detail = problem
+		if log.Missing > 0 {
+			r.Counts["first_gap_start"], r.Counts["first_gap_end"] = log.GapStart, log.GapEnd
+		}
 	} else {
 		r.Status = StatusPass
-		r.Detail = fmt.Sprintf("contiguous block_log [%d..%d] (%d rows)", minH, maxH, total)
+		r.Detail = fmt.Sprintf("contiguous block_log [%d..%d] (%d rows)", log.First, log.Last, log.Rows)
 	}
 	return r
 }
@@ -295,14 +289,12 @@ func checkRawMirrorCoverage(ctx context.Context, in Inputs) CheckResult {
 		return r
 	}
 	var rawN, blockN int64
-	if err := in.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM sync_state.raw_blocks WHERE chain_id = $1`, in.ChainID).Scan(&rawN); err != nil {
+	// Both counts must see the same committed window during live verification.
+	if err := in.Pool.QueryRow(ctx, `
+		SELECT (SELECT COUNT(*) FROM sync_state.raw_blocks WHERE chain_id = $1),
+		       (SELECT COUNT(*) FROM sync_state.block_log WHERE chain_id = $1)`, in.ChainID).Scan(&rawN, &blockN); err != nil {
 		r.Status = StatusFail
-		r.Detail = fmt.Sprintf("raw_blocks scan: %v", err)
-		return r
-	}
-	if err := in.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM sync_state.block_log WHERE chain_id = $1`, in.ChainID).Scan(&blockN); err != nil {
-		r.Status = StatusFail
-		r.Detail = fmt.Sprintf("block_log scan: %v", err)
+		r.Detail = fmt.Sprintf("raw mirror coverage: %v", err)
 		return r
 	}
 	r.Counts = map[string]any{

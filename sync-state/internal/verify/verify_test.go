@@ -104,6 +104,7 @@ func TestCheck_BlockLogCoverage(t *testing.T) {
 	chain := uniqueChainID(t)
 	t.Cleanup(func() {
 		_, _ = pool.Exec(ctx, `DELETE FROM sync_state.block_log WHERE chain_id = $1`, chain)
+		_, _ = pool.Exec(ctx, `DELETE FROM sync_state.sync_cursor WHERE chain_id = $1`, chain)
 	})
 	in := Inputs{Pool: pool, ChainID: chain}
 
@@ -113,7 +114,7 @@ func TestCheck_BlockLogCoverage(t *testing.T) {
 		t.Errorf("empty: status=%s", r.Status)
 	}
 
-	// Contiguous 1..5 -> PASS
+	// Contiguous 1..5 with a lost cursor must fail until the cursor agrees.
 	for h := int64(1); h <= 5; h++ {
 		_, err := pool.Exec(ctx, `
 			INSERT INTO sync_state.block_log
@@ -123,6 +124,13 @@ func TestCheck_BlockLogCoverage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed h=%d: %v", h, err)
 		}
+	}
+	r = runOne(ctx, checkBlockLogCoverage, in)
+	if r.Status != StatusFail || r.Counts["cursor_height"] != int64(0) {
+		t.Errorf("missing cursor: %+v", r)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO sync_state.sync_cursor (chain_id,last_height) VALUES ($1,5)`, chain); err != nil {
+		t.Fatal(err)
 	}
 	r = runOne(ctx, checkBlockLogCoverage, in)
 	if r.Status != StatusPass {
@@ -139,6 +147,19 @@ func TestCheck_BlockLogCoverage(t *testing.T) {
 	}
 	if r.Counts["missing_blocks"] != int64(1) {
 		t.Errorf("missing_blocks = %v want 1", r.Counts["missing_blocks"])
+	}
+	if r.Counts["first_gap_start"] != int64(3) || r.Counts["first_gap_end"] != int64(3) {
+		t.Errorf("first gap: %+v", r.Counts)
+	}
+
+	// The cursor also exposes a missing suffix past the last logged row.
+	if _, err := pool.Exec(ctx, `UPDATE sync_state.sync_cursor SET last_height=7 WHERE chain_id=$1`, chain); err != nil {
+		t.Fatal(err)
+	}
+	r = runOne(ctx, checkBlockLogCoverage, in)
+	if r.Status != StatusFail || r.Counts["missing_blocks"] != int64(3) ||
+		r.Counts["cursor_height"] != int64(7) || r.Counts["first_gap_start"] != int64(3) {
+		t.Errorf("gap and suffix: %+v", r)
 	}
 }
 
