@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"sync-state/internal/events"
 	"sync-state/internal/protocol"
 	"sync-state/internal/rpc"
+	"sync-state/internal/timing"
 )
 
 func TestV024BlockStatementTimeout(t *testing.T) {
@@ -77,6 +79,34 @@ func v024Clock() rpc.Event {
 	return rpc.Event{Type: "structs.structs.EventProductionDay", Attributes: []rpc.Attribute{
 		{Key: "clock", Value: `{"chainId":"structstestnet-111","day":"20000","version":1,"rules":{"work":"600000000","windowSeconds":86400,"mineSteps":3,"refineSteps":6}}`},
 	}}
+}
+
+func TestGuildLoadCandidates(t *testing.T) {
+	event := func(kind, key, value string) rpc.Event {
+		return rpc.Event{Type: "structs.structs." + kind, Attributes: []rpc.Attribute{{Key: key, Value: value}}}
+	}
+	b := &BlockBundle{TxResults: []rpc.TxResult{
+		{Events: []rpc.Event{
+			event("EventProductionOwner", "snapshot", `{"owner":{"playerId":"1-20"}}`),
+			event("EventGrid", "gridRecord", `{"attributeId":"4-1-20","value":"25000"}`),
+			event("EventGrid", "gridRecord", `"{\"attributeId\":\"3-1-21\",\"value\":\"\"}"`),
+			event("EventGrid", "gridRecord", `{"attributeId":"2-1-22"}`),
+			event("EventGrid", "gridRecord", `{"attributeId":"3-4-23"}`),
+		}},
+		{Code: 1, Events: []rpc.Event{event("EventProductionOwner", "snapshot", `{"owner":{"playerId":"1-24"}}`)}},
+	}}
+	ordered, err := rpc.OrderedEvents(nil, b.TxResults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Repeated identifiers are harmless. The SQL lookup and dirty set deduplicate them.
+	if got := guildLoadCandidates(b, ordered); !slices.Equal(got, []string{"1-20", "1-20", "1-21"}) {
+		t.Fatalf("load candidates: %v", got)
+	}
+	ordered = append(ordered, rpc.PositionedEvent{TxIndex: -1, Event: v024Clock()})
+	if got := guildLoadCandidates(b, ordered); len(got) != 0 {
+		t.Fatalf("rollover must use full guild metrics: %v", got)
+	}
 }
 
 func TestV024Receipts(t *testing.T) {
@@ -275,10 +305,32 @@ func TestV024Activation(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("v0.24.0", true, true)
-	if err = apply(tx, h+1); err != nil {
+	// Two load writes in one streaming block replace one contribution.
+	// The resulting guild projection must share the signing boundary.
+	exec(`INSERT INTO structs.guild(id) VALUES ('0-990945');
+		UPDATE structs.player SET guild_id='0-990945' WHERE id='1-990945';
+		INSERT INTO structs.api_leaderboard_guild
+		    (guild_id,player_count,member_capacity,member_load,shared_connection_capacity)
+		    VALUES ('0-990945',1,0,25000,0)`)
+	load := func(value string) rpc.Event {
+		return rpc.Event{Type: "structs.structs.EventGrid", Attributes: []rpc.Attribute{
+			{Key: "gridRecord", Value: fmt.Sprintf(`{"attributeId":"3-1-990945","value":"%s"}`, value)},
+		}}
+	}
+	ctx, recorder := timing.New(ctx)
+	if err = apply(tx, h+1, load("50"), load("70")); err != nil {
 		t.Fatal(err)
 	}
+	var total string
+	if err := tx.QueryRow(ctx, `SELECT member_load::text FROM structs.api_leaderboard_guild
+		WHERE guild_id='0-990945'`).Scan(&total); err != nil || total != "25070" ||
+		recorder.Counts["projection_load_deltas"] != 1 || recorder.Counts["projection_guilds"] != 1 {
+		t.Fatalf("streaming load=%s counts=%v error=%v", total, recorder.Counts, err)
+	}
 	check("v0.24.0", true, true)
+	exec(`UPDATE structs.api_refresh_state SET source_height=4796000 WHERE model='leaderboard_guild'`)
+	check("v0.24.0", false, false)
+	exec(`UPDATE structs.api_refresh_state SET source_height=4796001 WHERE model='leaderboard_guild'`)
 	cursor, err := db.ReadCursor(ctx, tx, chain)
 	if err != nil {
 		t.Fatal(err)

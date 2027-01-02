@@ -133,8 +133,9 @@ With `-tip-ws=false` (pure poll):
 | Apply block to DB                    | ~30 ms   |
 | **Total: commit -> committed row**   | **~700 ms avg, 1.2 s max** |
 
-In both cases the actual lag is dominated by the WebSocket/poll
-detection — the apply step is fast.
+These estimates assume a light block. When the cursor falls behind during
+production activity, compare the measured apply time with the interval
+between blocks before tuning the poller.
 
 ## Slow-block phase timings
 
@@ -190,13 +191,44 @@ pre-state; actual trigger queue membership may be smaller than this
 conservative set. The existing full-refresh path above 2,000 dirty keys
 was not changed by the experiment.
 
+### Guild load during production
+
+After v0.24 activation, a streaming block that changes only member load
+can update the guild totals from the affected players' contributions.
+The writer reads effective load before dispatch and after all block events,
+under the same projection lock. Repeated writes to one player count once.
+Both reads use `view.grid`, so settling a previously expired booking does
+not release its draw twice.
+
+The writer recalculates affected guilds in full on rollover, during
+activation and bulk projection, for mixed guild changes, or if the prior
+height, time, membership, total or booking evidence cannot support an
+incremental update. Both paths publish the same eight model watermarks
+with the block cursor. Signing readiness and the deployment schema are
+unchanged.
+
+When reviewing slow blocks, include both `guild_load_before` and
+`projection.leaderboard_guild`. The first measures pre-dispatch work.
+`projection_load_players` counts distinct owners marked by the handlers.
+`projection_load_deltas` counts owners processed incrementally, including
+those with zero net change. `projection_guilds` now includes guilds resolved
+from these owners. Earlier logs could report zero guilds during a full
+guild calculation.
+
+After replacing the writer, monitor lag and these phases through the
+first production rollover. Run `sync-state verify -write-report=false`
+on a current index. The API projection check independently compares
+guild totals with every member's effective grid load. Investigate any
+`leaderboard_differences` before treating the projection as healthy.
+
 ### Leaderboard aggregation planning
 
-Guild and substation aggregation reads only the grid attributes used by the
-metrics. The player join retains `capacity`, `load`, and `structsLoad`; the
-substation join retains `load` and `connectionCapacity`. Filtering is part of
-the left join, so members without these attributes still count with zero
-metrics. Shared substation capacity is still counted once for each guild.
+Full guild aggregation reads player `capacity`, `load` and `structsLoad`.
+Only players with production slots need the effective `structsLoad`
+lookup, including owners with no current job. The substation leaderboard
+uses member capacity and each station's own load and connection capacity.
+Members with no grid attributes still count. Each shared station contributes
+its connection capacity once per guild.
 
 These two aggregate statements use parameterized, unnamed extended-protocol
 execution. With PostgreSQL's normal `plan_cache_mode=auto`, each execution

@@ -814,7 +814,20 @@ SELECT COUNT(*) FROM delta`).Scan(&bankDiff)
 		r.Detail = fmt.Sprintf("guild bank reconciliation: %v", err)
 		return r
 	}
+	// Independently check incremental member loads against the full effective
+	// grid. Do this once per verification snapshot, outside block ingestion.
 	err = in.Pool.QueryRow(ctx, `
+WITH member AS (
+  SELECT p.guild_id, p.id,
+         COALESCE(MAX(gr.val) FILTER (WHERE gr.attribute_type='load'),0)
+       + COALESCE(MAX(gr.val) FILTER (WHERE gr.attribute_type='structsLoad'),0) AS load
+  FROM structs.player p LEFT JOIN view.grid gr ON gr.object_id=p.id
+    AND gr.attribute_type IN ('load','structsLoad')
+  WHERE p.guild_id IS NOT NULL
+  GROUP BY p.id, p.guild_id
+), guild_totals AS (
+  SELECT guild_id, COUNT(*) AS players, SUM(load) AS load FROM member GROUP BY guild_id
+)
 SELECT
   (SELECT COUNT(*) FROM structs.api_leaderboard_player a
    JOIN structs.player p ON p.id = a.player_id
@@ -831,10 +844,11 @@ SELECT
             WHEN x.denom='ore' THEN 0 ELSE x.balance*b.ratio END),0) END
         FROM structs.api_inventory x LEFT JOIN structs.api_guild_bank b ON b.denom=x.denom
         WHERE x.owner_type='player' AND x.owner_id=a.player_id)) +
-  (SELECT COUNT(*) FROM structs.api_leaderboard_guild a
-   JOIN structs.guild g ON g.id = a.guild_id
-   WHERE a.player_count IS DISTINCT FROM
-         (SELECT COUNT(*) FROM structs.player p WHERE p.guild_id = g.id)
+  (SELECT COUNT(*) FROM structs.guild g
+   LEFT JOIN structs.api_leaderboard_guild a ON g.id = a.guild_id
+   LEFT JOIN guild_totals t ON t.guild_id = g.id
+   WHERE a.player_count IS DISTINCT FROM COALESCE(t.players,0)
+      OR a.member_load IS DISTINCT FROM COALESCE(t.load,0)
       OR a.collateral IS DISTINCT FROM
          (SELECT gb.collateral FROM structs.api_guild_bank gb
            WHERE gb.guild_id = g.id AND gb.denom = 'uguild.' || g.id)

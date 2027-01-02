@@ -194,6 +194,13 @@ func (s *Syncer) applyBlockInTx(ctx context.Context, tx pgx.Tx, bundle *BlockBun
 		pendingErrs = append(pendingErrs, events.HandlerError{CompositeKey: "bank.match_block", Error: err.Error(), Severity: events.SeverityError})
 		return nil, fmt.Errorf("bank matching h=%d: %w", bundle.Height, err)
 	}
+	if v024 && !activation && !opts.DeferProjections {
+		next("guild_load_before")
+		if err := dirty.CaptureGuildLoads(ctx, tx, guildLoadCandidates(bundle, matched.Ordered), bundle.Height); err != nil {
+			return nil, fmt.Errorf("capture guild loads h=%d: %w", bundle.Height, err)
+		}
+		next("dispatch")
+	}
 	if err := s.dispatchEvents(ctx, tx, bundle, matched, buf, dirty, &pendingErrs, &numEvents, opts.workQueue, tracker); err != nil {
 		return nil, fmt.Errorf("dispatch h=%d: %w", bundle.Height, err)
 	}

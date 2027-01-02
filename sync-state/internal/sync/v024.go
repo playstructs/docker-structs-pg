@@ -9,9 +9,47 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"sync-state/internal/events"
+	"sync-state/internal/payload"
 	"sync-state/internal/protocol"
 	"sync-state/internal/rpc"
 )
+
+// Read only the identifiers needed for a pre-block load snapshot. The
+// handlers still validate the complete events and decide which rows changed.
+// Clock and catalog changes can affect jobs without an owner event.
+func guildLoadCandidates(b *BlockBundle, ordered []rpc.PositionedEvent) []string {
+	var ids []string
+	for _, p := range ordered {
+		if p.TxIndex >= 0 && b.TxResults[p.TxIndex].Code != 0 {
+			continue
+		}
+		switch p.Event.Type {
+		case "structs.structs.EventProductionDay", "structs.structs.EventStructType":
+			return nil
+		case "structs.structs.EventProductionOwner":
+			for _, a := range p.Event.Attributes {
+				if a.Key != "snapshot" {
+					continue
+				}
+				snapshot, err := payload.Decode[struct{ Owner struct{ PlayerID string } }]([]byte(a.Value))
+				if err == nil && snapshot.Owner.PlayerID != "" {
+					ids = append(ids, snapshot.Owner.PlayerID)
+				}
+			}
+		case "structs.structs.EventGrid":
+			for _, a := range p.Event.Attributes {
+				if a.Key != "gridRecord" {
+					continue
+				}
+				grid, err := payload.Decode[payload.Grid]([]byte(a.Value))
+				if err == nil && (strings.HasPrefix(grid.AttributeID, "3-1-") || strings.HasPrefix(grid.AttributeID, "4-1-")) {
+					ids = append(ids, grid.AttributeID[2:])
+				}
+			}
+		}
+	}
+	return ids
+}
 
 // Activation runs alone even during catch-up, but its census and copies
 // can be larger than a bulk window. Preserve an explicit zero timeout.

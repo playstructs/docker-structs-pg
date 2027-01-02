@@ -29,6 +29,9 @@ type Dirty struct {
 	// Structure draw alone changes the guild member_load aggregate. It has
 	// no effect on balances, token valuations or substation capacity.
 	LoadPlayers map[string]struct{}
+	// Immutable snapshot taken before dispatch under the projection lock.
+	// It is valid only for a single streaming block.
+	previousLoads map[string]guildLoad
 	// Native claims need an exact query after staking or reactor changes;
 	// merely dirtying a liquid balance does not invalidate existing evidence.
 	NativeAddresses map[string]struct{}
@@ -205,6 +208,7 @@ func (d *Dirty) Snapshot() Snapshot {
 		guildLabels:     cloneSet(d.guildLabels),
 		playerLabels:    cloneSet(d.playerLabels),
 		LoadPlayers:     cloneSet(d.LoadPlayers),
+		previousLoads:   d.previousLoads,
 		NativeAddresses: cloneSet(d.NativeAddresses), NativeReactors: cloneSet(d.NativeReactors),
 	}}
 }
@@ -222,6 +226,7 @@ func (d *Dirty) Merge(other *Dirty) {
 	if d == nil || other == nil {
 		return
 	}
+	d.previousLoads = nil
 	for _, pair := range [][2]map[string]struct{}{
 		{d.Addresses, other.Addresses}, {d.Players, other.Players},
 		{d.Guilds, other.Guilds}, {d.Reactors, other.Reactors},

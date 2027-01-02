@@ -276,7 +276,6 @@ func recompute(ctx context.Context, tx pgx.Tx, d *Dirty, height int64, sourceTim
 	}
 	refreshed := make([]string, 0, len(modelNames))
 	timing.Count(ctx, "projection_players", int64(len(d.Players)))
-	timing.Count(ctx, "projection_guilds", int64(len(d.guildMetrics)))
 	timing.Count(ctx, "projection_substations", int64(len(d.Substations)))
 	next("projection.inventory")
 	switch inv.mode {
@@ -590,23 +589,43 @@ WHERE (a.username, a.guild_id, a.alpha_balance, a.alpha_value)
 	return err
 }
 
-// Restrict players before aggregating grid rows, including every member of each
-// requested group. Guilds can share substations, so their station metric must
-// remain independent of guild membership. Substation refreshes restrict both.
-var guildMetricCTE = fmt.Sprintf(playerMetricSQL, "WHERE p.guild_id = ANY($1::varchar[])", "")
-var substationMetricCTE = fmt.Sprintf(playerMetricSQL, "WHERE p.substation_id = ANY($1::varchar[])", "WHERE s.id = ANY($1::varchar[])")
-
-const playerMetricSQL = `
+// view.grid only adjusts player structsLoad. Without a production_slot its
+// value is the raw value. Check slot membership once as a set, then let the
+// view validate both slots for those owners, including expired jobs and
+// progress retained after release. Never infer effective draw from job_day.
+const guildMetricCTE = `
 WITH player_metric AS (
   SELECT p.id, p.guild_id, p.substation_id,
          COALESCE(MAX(gr.val) FILTER (WHERE gr.attribute_type = 'capacity'), 0) AS capacity,
          COALESCE(MAX(gr.val) FILTER (WHERE gr.attribute_type = 'load'), 0)
-           + COALESCE(MAX(gr.val) FILTER (WHERE gr.attribute_type = 'structsLoad'), 0) AS load
+           + COALESCE(MAX(CASE WHEN gr.object_id IN (SELECT player_id FROM structs.production_slot)
+                               THEN (SELECT e.val FROM view.grid e WHERE e.id = gr.id)
+                               ELSE gr.val END) FILTER (WHERE gr.attribute_type = 'structsLoad'), 0) AS load
   FROM structs.player p
-  LEFT JOIN view.grid gr ON gr.object_id = p.id
+  LEFT JOIN structs.grid gr ON gr.object_id = p.id
     AND gr.attribute_type IN ('capacity', 'load', 'structsLoad')
-  %s
+  WHERE p.guild_id = ANY($1::varchar[])
   GROUP BY p.id, p.guild_id, p.substation_id
+),
+guild_metric AS (
+  SELECT guild_id, COUNT(*) AS player_count, SUM(capacity) AS capacity, SUM(load) AS load
+  FROM player_metric GROUP BY guild_id
+),
+substation_metric AS (
+  SELECT s.id, MAX(gr.val) AS connection_capacity
+  FROM structs.substation s
+  JOIN structs.grid gr ON gr.object_id = s.id AND gr.attribute_type = 'connectionCapacity'
+  GROUP BY s.id
+)`
+
+// A substation needs member capacity across all guilds, never member load.
+const substationMetricCTE = `
+WITH player_metric AS (
+  SELECT p.id, p.substation_id, MAX(gr.val) AS capacity
+  FROM structs.player p
+  LEFT JOIN structs.grid gr ON gr.object_id = p.id AND gr.attribute_type = 'capacity'
+  WHERE p.substation_id = ANY($1::varchar[])
+  GROUP BY p.id, p.substation_id
 ),
 substation_metric AS (
   SELECT s.id,
@@ -615,12 +634,19 @@ substation_metric AS (
   FROM structs.substation s
   LEFT JOIN structs.grid gr ON gr.object_id = s.id
     AND gr.attribute_type IN ('load', 'connectionCapacity')
-  %s
+  WHERE s.id = ANY($1::varchar[])
   GROUP BY s.id
 )`
 
 func recomputeGuilds(ctx context.Context, tx pgx.Tx, d *Dirty) error {
 	ids := keys(d.guildMetrics)
+	timing.Count(ctx, "projection_load_players", int64(len(d.LoadPlayers)))
+	// A move, capacity change, bank change, or rename needs the wider refresh.
+	if len(d.LoadPlayers) > 0 && len(ids) == 0 && len(d.guildLabels) == 0 {
+		if done, err := applyGuildLoadChanges(ctx, tx, d); done || err != nil {
+			return err
+		}
+	}
 	// Resolve load-only owners here, after balance, bank and holder expansion.
 	// Ordinary membership changes already include both old and new guilds.
 	if len(d.LoadPlayers) != 0 {
@@ -660,6 +686,7 @@ WHERE NOT EXISTS (SELECT FROM structs.api_leaderboard_guild a WHERE a.guild_id=l
 			return err
 		}
 	}
+	timing.Count(ctx, "projection_guilds", int64(len(ids)))
 	if len(ids) == 0 {
 		return nil
 	}
@@ -676,8 +703,8 @@ INSERT INTO structs.api_leaderboard_guild AS a (
   guild_id, name, onchain_name, player_count, collateral, supply,
   member_capacity, member_load, shared_connection_capacity
 )
-SELECT g.id, gm.name, g.name, COUNT(pm.id), gb.collateral, gb.supply,
-       COALESCE(SUM(pm.capacity), 0), COALESCE(SUM(pm.load), 0),
+SELECT g.id, gm.name, g.name, COALESCE(m.player_count, 0), gb.collateral, gb.supply,
+       COALESCE(m.capacity, 0), COALESCE(m.load, 0),
        COALESCE((
          SELECT SUM(sm.connection_capacity)
          FROM substation_metric sm
@@ -688,10 +715,9 @@ SELECT g.id, gm.name, g.name, COUNT(pm.id), gb.collateral, gb.supply,
        ), 0)
 FROM structs.guild g
 LEFT JOIN structs.guild_meta gm ON gm.id = g.id
-LEFT JOIN player_metric pm ON pm.guild_id = g.id
+LEFT JOIN guild_metric m ON m.guild_id = g.id
 LEFT JOIN structs.api_guild_bank gb ON gb.guild_id = g.id AND gb.denom = 'uguild.' || g.id
 WHERE g.id = ANY($1::varchar[])
-GROUP BY g.id, gm.name, g.name, gb.collateral, gb.supply
 ON CONFLICT (guild_id) DO UPDATE
 SET name=EXCLUDED.name, onchain_name=EXCLUDED.onchain_name, player_count=EXCLUDED.player_count,
     collateral=EXCLUDED.collateral, supply=EXCLUDED.supply, member_capacity=EXCLUDED.member_capacity,
